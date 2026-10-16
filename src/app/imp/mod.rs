@@ -37,6 +37,9 @@ pub struct Application {
     pub(super) volume: Cell<u32>,
     pub(super) muted: Cell<bool>,
     pub(super) use_symbolic_icons: Cell<bool>,
+
+    // Startup work runs on the first activation only.
+    pub(super) activated: Cell<bool>,
 }
 
 #[glib::object_subclass]
@@ -101,6 +104,7 @@ impl Default for Application {
             volume: Cell::new(0),
             muted: Cell::new(false),
             use_symbolic_icons: Cell::new(true),
+            activated: Cell::new(false),
         }
     }
 }

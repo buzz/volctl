@@ -19,6 +19,16 @@ impl ApplicationImpl for Application {
     fn activate(&self) {
         self.parent_activate();
 
+        // Everything below is one-time startup, not "bring the app forward":
+        // re-running it adds another tray registration and timer, and PulseAudio
+        // answers the second connect with "Bad state". Returning before hold()
+        // also keeps the first guard instead of replacing it.
+        if self.activated.get() {
+            tracing::debug!("activate: already initialised, ignoring re-activation");
+            return;
+        }
+        self.activated.set(true);
+
         // Prevent GTK main loop from exiting without window.
         *self.hold_guard.borrow_mut() = Some(self.obj().hold());
 
