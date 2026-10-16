@@ -38,8 +38,11 @@ pub fn create_monitor_stream(
     vu_enabled: &Arc<AtomicBool>,
 ) -> Result<Rc<RefCell<Stream>>, PulseError> {
     let attr = BufferAttr {
+        // The spec below is 144 Hz mono f32, so one 4 byte fragment is exactly
+        // one sample and one peak per callback.
         fragsize: 4,
-        maxlength: u32::MAX,
+        // ~2 minutes of peaks, instead of growing without bound if reads stall.
+        maxlength: 64 * 1024,
         ..Default::default()
     };
 
