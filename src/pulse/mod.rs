@@ -4,7 +4,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use libpulse::callbacks::ListResult;
 use libpulse::context::introspect::{ServerInfo, SinkInfo, SinkInputInfo};
@@ -16,6 +17,10 @@ use libpulse::stream::Stream;
 use libpulse::volume::{ChannelVolumes, Volume};
 
 use crate::constants::{MAX_NATURAL_VOL, MAX_SCALE_VOL};
+
+/// How long `Pulse::connect` waits for the context to leave the connecting
+/// states. PipeWire usually answers in single-digit milliseconds.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 use crate::errors::PulseError;
 
 mod monitor;
@@ -77,23 +82,22 @@ impl Pulse {
 
     /// Initiates a connection to pulse. Blocks until success.
     pub fn connect(&mut self) -> Result<(), PulseError> {
-        // 1. Set up state callback
+        // 1. Set up state callback.
+        //
+        // The callback runs on the PulseAudio thread, so it must not touch any
+        // Rust handle this thread shares: it used to borrow the context and the
+        // mainloop, and a try_borrow that failed under our own borrow silently
+        // dropped the wake-up. It now only flags the change and wakes the waiter
+        // in step 3, which owns no borrow while it waits.
+        let woken = Arc::new(Mutex::new(false));
+        let cvar = Arc::new(Condvar::new());
         {
             let mut ctx = self.context.borrow_mut();
-            let ml_weak = Rc::downgrade(&self.mainloop);
-            let ctx_weak = Rc::downgrade(&self.context);
+            let (flag, cvar) = (Arc::clone(&woken), Arc::clone(&cvar));
 
             ctx.set_state_callback(Some(Box::new(move || {
-                if let (Some(ml_rc), Some(ctx_rc)) = (ml_weak.upgrade(), ctx_weak.upgrade())
-                    && let Ok(state) = ctx_rc.try_borrow().map(|c| c.get_state())
-                    && matches!(
-                        state,
-                        ContextState::Ready | ContextState::Failed | ContextState::Terminated
-                    )
-                    && let Ok(mut ml) = ml_rc.try_borrow_mut()
-                {
-                    ml.signal(false);
-                }
+                *flag.lock().unwrap() = true;
+                cvar.notify_all();
             })));
 
             ctx.connect(None, CtxFlagSet::NOFLAGS, None).map_err(|e| {
@@ -111,9 +115,10 @@ impl Pulse {
             ml.unlock();
         }
 
-        // 3. Wait for Ready state - Polling with Sleep
-        // This avoids the ml.wait() deadlock entirely by not holding a lock
-        // while the background thread is trying to signal or update state.
+        // 3. Wait for the context to settle, on the callback's notifications
+        // rather than by polling. The 100 ms timeout is only a safety net in
+        // case a state change races with the flag being cleared.
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
         loop {
             let state = {
                 let mut ml = self.mainloop.borrow_mut();
@@ -130,10 +135,21 @@ impl Pulse {
                     return Err(PulseError::SessionTerminated);
                 }
                 _ => {
-                    // Drop all borrows and sleep for a tiny bit.
-                    // This gives the PulseAudio thread plenty of room to
-                    // acquire the RefCell borrow and run callbacks.
-                    std::thread::sleep(Duration::from_millis(10));
+                    let mut flag = woken.lock().unwrap();
+                    if !*flag {
+                        let (guard, timed_out) = cvar
+                            .wait_timeout(flag, Duration::from_millis(100))
+                            .map_err(|_| PulseError::SessionTerminated)?;
+                        if timed_out.timed_out() && Instant::now() > deadline {
+                            self.mainloop.borrow_mut().stop();
+                            return Err(PulseError::ConnectionFailed(format!(
+                                "still connecting after {} s",
+                                CONNECT_TIMEOUT.as_secs()
+                            )));
+                        }
+                        flag = guard;
+                    }
+                    *flag = false;
                 }
             }
         }
