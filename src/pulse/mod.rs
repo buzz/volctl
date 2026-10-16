@@ -473,16 +473,9 @@ impl Pulse {
         };
 
         if let Some(stream) = stream_opt {
-            let mut monitor = stream.monitor.borrow_mut();
-            let mut mainloop = self.mainloop.borrow_mut();
-            mainloop.lock();
-
-            if monitor.get_state().is_good() {
-                monitor.set_read_callback(None);
-                let _ = monitor.disconnect();
-            }
-
-            mainloop.unlock();
+            // Regardless of state: when a monitored app stops, the record stream
+            // has usually already left Creating|Ready.
+            monitor::teardown_monitor_stream(&self.mainloop, &stream.monitor);
         }
 
         match t {
@@ -530,12 +523,12 @@ impl Pulse {
 // Clean up resources when Pulse is dropped
 impl Drop for Pulse {
     fn drop(&mut self) {
-        // Disconnect streams
+        // Detach callbacks and disconnect, or they fire while we are being freed.
         for stream in self.sinks.values() {
-            let _ = stream.monitor.borrow_mut().disconnect();
+            monitor::teardown_monitor_stream(&self.mainloop, &stream.monitor);
         }
         for stream in self.sink_inputs.values() {
-            let _ = stream.monitor.borrow_mut().disconnect();
+            monitor::teardown_monitor_stream(&self.mainloop, &stream.monitor);
         }
 
         // Stop mainloop

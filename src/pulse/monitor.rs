@@ -69,17 +69,23 @@ pub fn create_monitor_stream(
 
         // Setup read callback BEFORE connect_record to avoid a race where
         // PulseAudio delivers data before the handler is installed.
-        let stream_clone = stream.clone();
+        //
+        // Weak on purpose: the closure lives inside the Stream, so a strong Rc
+        // would form a Stream -> callback -> Stream cycle and leak every C
+        // pa_stream with its audio buffers.
+        let stream_weak = Rc::downgrade(&stream);
         let tx_read = tx.clone();
         let tx_suspend = tx.clone();
         let vu_enabled = vu_enabled.clone();
 
         stream_mut.set_read_callback(Some(Box::new(move |_| {
             // IMPORTANT: We are in the pulse thread.
-            // Borrowing stream_clone is safe because set_read_callback implies strict ownership rules
-            // and the main loop is locked during this callback.
+            // Safe to borrow: callbacks only fire while the mainloop is locked.
+            let Some(stream_rc) = stream_weak.upgrade() else {
+                return;
+            };
             monitor_read_callback(
-                &mut stream_clone.borrow_mut(),
+                &mut stream_rc.borrow_mut(),
                 t,
                 stream_index,
                 &tx_read,
@@ -124,6 +130,27 @@ pub fn create_monitor_stream(
     }
 
     Ok(stream)
+}
+
+/// Clear the callbacks PulseAudio may still invoke for this stream, then
+/// disconnect it. The binding does not drop closures it was handed, and the C
+/// pa_stream can outlive the Rust wrapper, so this must run while the wrapper is
+/// still alive.
+pub fn teardown_monitor_stream(mainloop: &RefCell<Mainloop>, stream: &Rc<RefCell<Stream>>) {
+    let mut ml = mainloop.borrow_mut();
+    // Lock before borrowing: the read callback borrows the same RefCell on the
+    // PulseAudio thread.
+    ml.lock();
+    let stream = &mut *stream.borrow_mut();
+
+    stream.set_read_callback(None);
+    stream.set_suspended_callback(None);
+
+    if stream.get_state().is_good() {
+        let _ = stream.disconnect();
+    }
+
+    ml.unlock();
 }
 
 /// Standalone callback logic for monitors.
