@@ -155,27 +155,42 @@ impl Pulse {
         }
 
         // 4. Success
-        self.context.borrow_mut().set_state_callback(None);
+        self.with_locked(|ctx| ctx.set_state_callback(None));
         self.subscribe();
         Ok(())
     }
 
+    /// Run `f` against the context with the mainloop locked.
+    ///
+    /// PulseAudio invokes context and stream callbacks on its own thread, under
+    /// that lock. Any call that queues an operation or swaps a callback has to
+    /// take the lock too, or it races the introspection callbacks over the
+    /// bindings' internal RefCells.
+    fn with_locked<R>(&self, f: impl FnOnce(&mut Context) -> R) -> R {
+        let mut mainloop = self.mainloop.borrow_mut();
+        mainloop.lock();
+        let result = f(&mut self.context.borrow_mut());
+        mainloop.unlock();
+        result
+    }
+
     /// Sets the volume of the stream.
     pub fn set_volume(&self, t: StreamType, index: u32, volumes: ChannelVolumes) {
-        let mut introspect = self.context.borrow().introspect();
-
         // The Operation is fire-and-forget: we pass None as the callback and let
         // it drop immediately. pa_operation_unref (called on Drop) only decrements
         // our reference — PulseAudio holds its own reference while processing,
         // so the operation completes correctly.
-        match t {
-            StreamType::Sink => {
-                let _op = introspect.set_sink_volume_by_index(index, &volumes, None);
+        self.with_locked(|ctx| {
+            let mut introspect = ctx.introspect();
+            match t {
+                StreamType::Sink => {
+                    let _op = introspect.set_sink_volume_by_index(index, &volumes, None);
+                }
+                StreamType::SinkInput => {
+                    let _op = introspect.set_sink_input_volume(index, &volumes, None);
+                }
             }
-            StreamType::SinkInput => {
-                let _op = introspect.set_sink_input_volume(index, &volumes, None);
-            }
-        }
+        });
     }
 
     /// Mutes or unmutes a stream.
@@ -198,17 +213,18 @@ impl Pulse {
             }
         };
 
-        let mut introspect = self.context.borrow().introspect();
-
         // Fire-and-forget: see set_volume for why dropping Operation is safe.
-        match t {
-            StreamType::Sink => {
-                let _op = introspect.set_sink_mute_by_index(index, mute, None);
+        self.with_locked(|ctx| {
+            let mut introspect = ctx.introspect();
+            match t {
+                StreamType::Sink => {
+                    let _op = introspect.set_sink_mute_by_index(index, mute, None);
+                }
+                StreamType::SinkInput => {
+                    let _op = introspect.set_sink_input_mute(index, mute, None);
+                }
             }
-            StreamType::SinkInput => {
-                let _op = introspect.set_sink_input_mute(index, mute, None);
-            }
-        }
+        });
     }
 
     /// Binds listeners to server events.
