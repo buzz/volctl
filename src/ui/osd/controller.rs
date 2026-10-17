@@ -137,3 +137,32 @@ impl OsdStateController {
         self.volume.get() as f64 / crate::constants::MAX_NATURAL_VOL as f64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_timers_releases_what_the_closures_hold() {
+        let state = OsdStateController::new();
+        let held = Rc::new(());
+        let weak = Rc::downgrade(&held);
+
+        for _ in 0..2 {
+            let clone = held.clone();
+            state.begin_hide_timeout(60_000, move || {
+                let _ = &clone;
+            });
+        }
+        let clone = held.clone();
+        state.begin_fade_out(move |_| {
+            let _ = &clone;
+        });
+        // The second hide replaced the first, so two closures hold it.
+        assert_eq!(Rc::strong_count(&held), 3);
+
+        drop(held);
+        state.cancel_timers();
+        assert!(weak.upgrade().is_none(), "a timer still owns the surface");
+    }
+}

@@ -229,3 +229,15 @@ impl OsdController {
         self.surface.destroy();
     }
 }
+
+/// A pending hide installs a closure that owns the surface, and through it its
+/// window. Those live in a glib source rather than in this struct, so they keep
+/// the window alive after it has nobody to answer to: cancelling here is what
+/// makes dropping the controller actually drop the OSD. Touching the widget
+/// itself on this path is left to [`OsdController::destroy`], which runs while
+/// GTK is known to be up.
+impl Drop for OsdController {
+    fn drop(&mut self) {
+        self.controller.cancel_timers();
+    }
+}
