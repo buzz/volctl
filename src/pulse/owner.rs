@@ -306,22 +306,41 @@ impl Owner {
         });
     }
 
+    /// Re-reads one stream. A reply that carries nothing means the index is
+    /// gone: that has to be said out loud, or a change racing a removal leaves
+    /// the row and its monitor standing for the life of the process.
     fn refresh(&mut self, t: StreamType, index: u32) {
         let tx = self.msg_tx.clone();
         match t {
             StreamType::Sink => self.with_locked(move |ctx| {
-                let _ = ctx.introspect().get_sink_info_by_index(index, move |res| {
-                    if let ListResult::Item(item) = res {
-                        send_sink_info(&tx, item)
-                    }
-                });
+                let mut found = false;
+                let _ = ctx
+                    .introspect()
+                    .get_sink_info_by_index(index, move |res| match res {
+                        ListResult::Item(item) => {
+                            found = true;
+                            send_sink_info(&tx, item)
+                        }
+                        ListResult::End | ListResult::Error if !found => {
+                            let _ = tx.send(TxMessage::StreamRemove(StreamType::Sink, index));
+                        }
+                        _ => {}
+                    });
             }),
             StreamType::SinkInput => self.with_locked(move |ctx| {
-                let _ = ctx.introspect().get_sink_input_info(index, move |res| {
-                    if let ListResult::Item(item) = res {
-                        send_sink_input_info(&tx, item)
-                    }
-                });
+                let mut found = false;
+                let _ = ctx
+                    .introspect()
+                    .get_sink_input_info(index, move |res| match res {
+                        ListResult::Item(item) => {
+                            found = true;
+                            send_sink_input_info(&tx, item)
+                        }
+                        ListResult::End | ListResult::Error if !found => {
+                            let _ = tx.send(TxMessage::StreamRemove(StreamType::SinkInput, index));
+                        }
+                        _ => {}
+                    });
             }),
         }
     }
