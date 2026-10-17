@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::PoisonError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -243,7 +243,8 @@ impl Owner {
                     t,
                     index,
                     monitor_index,
-                } => self.open_monitor(t, index, monitor_index),
+                    peak,
+                } => self.open_monitor(t, index, monitor_index, peak),
                 Command::CloseMonitor { t, index } => self.close_monitor(t, index),
                 Command::Refresh { t, index } => self.refresh(t, index),
                 Command::RefreshServer => self.refresh_server(),
@@ -347,7 +348,13 @@ impl Owner {
 
     // --- Monitor streams (peak detection) ---
 
-    fn open_monitor(&mut self, t: StreamType, index: u32, monitor_index: u32) {
+    fn open_monitor(
+        &mut self,
+        t: StreamType,
+        index: u32,
+        monitor_index: u32,
+        peak: Arc<AtomicU32>,
+    ) {
         self.close_monitor(t, index);
         let key = (t, index);
 
@@ -357,7 +364,7 @@ impl Owner {
             t,
             index,
             monitor_index,
-            &self.msg_tx,
+            &peak,
             &self.vu_enabled,
         ) {
             Ok(stream) => {
@@ -390,7 +397,6 @@ impl Owner {
         for stream in monitors.values() {
             let mut stream = stream.borrow_mut();
             stream.set_read_callback(None);
-            stream.set_suspended_callback(None);
         }
 
         {

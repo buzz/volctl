@@ -1,6 +1,9 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use libpulse::volume::ChannelVolumes;
 
-use crate::constants::{MAX_NATURAL_VOL, MAX_SCALE_VOL, MAX_VOL_SCALE, PEAKS_RATE};
+use crate::constants::{MAX_NATURAL_VOL, MAX_SCALE_VOL, MAX_VOL_SCALE};
 
 /// Type of PulseAudio stream.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -35,8 +38,33 @@ pub struct TxStreamData {
 pub struct StreamData {
     pub data: MeterData,
     pub peak: u32,
-    /// Monotonic time (ms) when `peak` was last updated. Used for smooth decay.
+    /// Loudness since the last poll, written by the audio thread's read
+    /// callback. A cell rather than a channel message: peaks arrive at 144 Hz
+    /// per stream and only the newest one is ever drawn, so queueing them costs
+    /// memory a stalled main loop would keep piling up.
+    pub peak_cell: Arc<AtomicU32>,
+    /// `glib::monotonic_time()` (microseconds) of the last poll.
     pub peak_time: u64,
+}
+
+/// Full scale falls to zero in this long, in seconds.
+const PEAK_DECAY_SECONDS: f64 = 1.0;
+
+impl StreamData {
+    /// Take the newest peak and let an ageing one fall away.
+    pub fn poll_peak(&mut self, now: u64) -> bool {
+        let fresh = self.peak_cell.swap(0, Ordering::Relaxed);
+        let elapsed = now.saturating_sub(self.peak_time) as f64 / 1_000_000.0;
+        self.peak_time = now;
+
+        let decay = elapsed * MAX_SCALE_VOL as f64 / PEAK_DECAY_SECONDS;
+        let fell = (self.peak as f64 - decay).max(0.0) as u32;
+        let peak = fresh.max(fell);
+
+        let changed = peak != self.peak;
+        self.peak = peak;
+        changed
+    }
 }
 
 /// Messages from the audio thread to the GTK thread.
@@ -44,10 +72,6 @@ pub enum TxMessage {
     DefaultSinkName(String),
     StreamUpdate(StreamType, Box<TxStreamData>),
     StreamRemove(StreamType, u32),
-    Peak(StreamType, u32, u32),
-    /// Sent when a monitor stream is suspended (e.g., the monitored audio app paused/stopped).
-    /// Triggers immediate peak decay to zero for the affected stream.
-    PeakZero(StreamType, u32),
     /// The audio thread could not reach the server; carries the reason.
     ConnectFailed(String),
 }
@@ -72,6 +96,8 @@ pub enum Command {
         index: u32,
         /// Monitor source of a sink, or the sink a sink input plays into.
         monitor_index: u32,
+        /// Where the read callback leaves peaks for this stream.
+        peak: Arc<AtomicU32>,
     },
     CloseMonitor {
         t: StreamType,
@@ -89,21 +115,6 @@ pub enum Command {
 }
 
 // --- Peak helpers ---
-
-/// Apply a minimum decay floor to a new peak value.
-///
-/// Prevents the peak from dropping by more than one sample period's worth of decay
-/// between consecutive peak samples. Matches pavucontrol's `updatePeak` behavior
-/// for smoother VU meter transitions.
-pub fn apply_peak_floor(current_peak: u32, new_peak: u32) -> u32 {
-    let floor = MAX_SCALE_VOL as f64 / PEAKS_RATE as f64;
-    if current_peak as f64 >= floor {
-        let min_val = (current_peak as f64 - floor).round() as u32;
-        new_peak.max(min_val)
-    } else {
-        new_peak
-    }
-}
 
 /// Helper function to scale a raw peak value (0..1) to the volume scale (0..MAX_SCALE_VOL).
 ///
@@ -153,5 +164,47 @@ pub fn get_description_from_sink_input(
         (Some(app), Some(media)) => format!("<b>{}</b>: {}", app, media),
         (Some(app), None) => app.to_owned(),
         (None, _) => item.name.clone().unwrap_or_default().into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream() -> StreamData {
+        StreamData {
+            data: MeterData::default(),
+            peak: 0,
+            peak_cell: Arc::new(AtomicU32::new(0)),
+            peak_time: 0,
+        }
+    }
+
+    #[test]
+    fn a_poll_takes_the_loudest_callback_since_the_last_one() {
+        let mut s = stream();
+        for value in [400, 900, 10] {
+            s.peak_cell.fetch_max(value, Ordering::Relaxed);
+        }
+
+        assert!(s.poll_peak(0));
+        assert_eq!(s.peak, 900);
+        assert_eq!(s.peak_cell.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_peak_nobody_reads_does_not_survive_the_next_frame() {
+        let mut s = stream();
+        s.peak_cell.store(MAX_SCALE_VOL, Ordering::Relaxed);
+        assert!(s.poll_peak(0));
+
+        assert!(s.poll_peak(500_000));
+        assert_eq!(s.peak, MAX_SCALE_VOL / 2);
+
+        assert!(s.poll_peak(1_500_000));
+        assert_eq!(s.peak, 0);
+
+        // Nothing moves, so nothing asks for a redraw.
+        assert!(!s.poll_peak(2_500_000));
     }
 }

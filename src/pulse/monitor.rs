@@ -1,10 +1,9 @@
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use libpulse::context::Context;
@@ -13,7 +12,7 @@ use libpulse::mainloop::threaded::Mainloop;
 use libpulse::sample::{Format, Spec};
 use libpulse::stream::{FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream};
 
-use super::types::{StreamType, TxMessage, calculate_peak};
+use super::types::{StreamType, calculate_peak};
 use crate::constants::PEAKS_RATE;
 use crate::errors::PulseError;
 
@@ -24,7 +23,7 @@ pub fn create_monitor_stream(
     t: StreamType,
     stream_index: u32,
     monitor_index: u32,
-    tx: &Sender<TxMessage>,
+    peak: &Arc<AtomicU32>,
     vu_enabled: &Arc<AtomicBool>,
 ) -> Result<Rc<RefCell<Stream>>, PulseError> {
     // A sink is recorded from its monitor source, addressed by index; a sink
@@ -79,8 +78,7 @@ pub fn create_monitor_stream(
         // would form a Stream -> callback -> Stream cycle and leak every C
         // pa_stream with its audio buffers.
         let stream_weak = Rc::downgrade(&stream);
-        let tx_read = tx.clone();
-        let tx_suspend = tx.clone();
+        let peak_cell = Arc::clone(peak);
         let vu_enabled = vu_enabled.clone();
 
         stream_mut.set_read_callback(Some(Box::new(move |_| {
@@ -93,25 +91,12 @@ pub fn create_monitor_stream(
             // the runtime aborts the process instead. Nothing in the peak path
             // is worth dying for, so stop the unwind here and log.
             if catch_unwind(AssertUnwindSafe(|| {
-                monitor_read_callback(
-                    &mut stream_rc.borrow_mut(),
-                    t,
-                    stream_index,
-                    &tx_read,
-                    &vu_enabled,
-                );
+                monitor_read_callback(&mut stream_rc.borrow_mut(), &peak_cell, &vu_enabled);
             }))
             .is_err()
             {
                 tracing::error!(?t, stream_index, "panic in monitor read callback");
             }
-        })));
-
-        // Setup suspended callback: when the stream is suspended (e.g., the
-        // monitored audio app pauses/stops), immediately zero the peak.
-        // This matches pavucontrol's behavior of calling decayToZero().
-        stream_mut.set_suspended_callback(Some(Box::new(move || {
-            let _ = tx_suspend.send(TxMessage::PeakZero(t, stream_index));
         })));
 
         // Build flags: always use DONT_MOVE, ADJUST_LATENCY, PEAK_DETECT.
@@ -160,7 +145,6 @@ pub fn teardown_monitor_stream(mainloop: &RefCell<Mainloop>, stream: Rc<RefCell<
     {
         let mut stream = stream.borrow_mut();
         stream.set_read_callback(None);
-        stream.set_suspended_callback(None);
 
         if stream.get_state().is_good() {
             let _ = stream.disconnect();
@@ -172,15 +156,10 @@ pub fn teardown_monitor_stream(mainloop: &RefCell<Mainloop>, stream: Rc<RefCell<
 }
 
 /// Standalone callback logic for monitors.
-/// Always reads and discards audio data (prevents buffer overflow),
-/// but only sends peak messages when `vu_enabled` is true.
-fn monitor_read_callback(
-    stream: &mut Stream,
-    t: StreamType,
-    index: u32,
-    tx: &Sender<TxMessage>,
-    vu_enabled: &Arc<AtomicBool>,
-) {
+/// Always reads and discards audio data (prevents buffer overflow), but only
+/// records a peak while `vu_enabled` is set. The cell takes `fetch_max`, so
+/// several callbacks between two polls keep the loudest of them.
+fn monitor_read_callback(stream: &mut Stream, peak: &AtomicU32, vu_enabled: &Arc<AtomicBool>) {
     let mut raw_peak: f32 = 0.0;
 
     while stream.readable_size().unwrap_or(0) > 0 {
@@ -204,10 +183,9 @@ fn monitor_read_callback(
         }
     }
 
-    // Only send peak messages when VU monitoring is active
+    // Only record peaks when VU monitoring is active
     if raw_peak > 0.0 && vu_enabled.load(Ordering::Relaxed) {
-        let peak = calculate_peak(raw_peak);
-        let _ = tx.send(TxMessage::Peak(t, index, peak));
+        peak.fetch_max(calculate_peak(raw_peak), Ordering::Relaxed);
     }
 }
 

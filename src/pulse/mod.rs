@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use libpulse::volume::{ChannelVolumes, Volume};
 
-use crate::constants::{MAX_NATURAL_VOL, MAX_SCALE_VOL};
+use crate::constants::MAX_NATURAL_VOL;
 use crate::errors::PulseError;
 
 mod monitor;
@@ -119,61 +119,37 @@ impl Pulse {
         self.send(Command::SetMuted { t, index, mute });
     }
 
-    /// Handles queued messages from the audio thread.
-    /// Returns true if the layout needs a refresh.
+    /// Applies what the audio thread reported since the last frame, then
+    /// refreshes the peaks.
+    ///
+    /// Returns true if anything on screen changed.
     pub fn update(&mut self) -> bool {
         // Monotonic time is used for frame-rate independent peak decay.
         // Suspend/resume jumps are acceptable here as they simply advance
         // the decay, causing peaks to drop to zero faster after wake.
         let now = glib::monotonic_time() as u64;
 
-        // Phase 1: Reset peaks for streams that will receive new data this frame.
-        // Streams without new peak data keep their peak (applies decay below).
-        for stream in self.sinks.values_mut() {
-            stream.peak = 0;
-        }
-        for stream in self.sink_inputs.values_mut() {
-            stream.peak = 0;
-        }
+        let mut dirty = false;
 
-        let mut received = false;
-
-        // Phase 2: Drain the channel non-blocking and apply new peak data.
         while let Some(msg) = self.take_msg() {
-            received = true;
             match msg {
                 TxMessage::DefaultSinkName(sink) => self.update_default(sink),
                 TxMessage::StreamUpdate(t, data) => self.update_stream(t, *data),
                 TxMessage::StreamRemove(t, ind) => self.remove_stream(t, ind),
-                TxMessage::Peak(t, ind, peak) => self.update_peak(t, ind, peak, now),
-                TxMessage::PeakZero(t, ind) => self.zero_peak(t, ind, now),
                 TxMessage::ConnectFailed(reason) => {
                     self.error = Some(PulseError::ConnectionFailed(reason));
                 }
             }
+            dirty = true;
         }
 
-        // Phase 3: Apply smooth linear decay to streams without new peak data.
-        // Peak decreases by at most `elapsed_seconds * MAX_SCALE_VOL` per frame,
-        // reaching zero in ~1 second.
         for streams in [&mut self.sinks, &mut self.sink_inputs] {
             for stream in streams.values_mut() {
-                let elapsed_ms = now.saturating_sub(stream.peak_time);
-                if elapsed_ms > 0 {
-                    let decay_step = (elapsed_ms as f64 / 1000.0) * MAX_SCALE_VOL as f64;
-                    let current = stream.peak as f64;
-                    stream.peak = if current >= decay_step {
-                        (current - decay_step) as u32
-                    } else {
-                        0
-                    };
-                    // Advance peak_time so decay is frame-rate independent
-                    stream.peak_time = now;
-                }
+                dirty |= stream.poll_peak(now);
             }
         }
 
-        received
+        dirty
     }
 
     fn take_msg(&self) -> Option<TxMessage> {
@@ -224,15 +200,18 @@ impl Pulse {
         match entry {
             Some(stream) => stream.data = data,
             None => {
+                let peak = Arc::new(AtomicU32::new(0));
                 self.send(Command::OpenMonitor {
                     t,
                     index,
                     monitor_index: stream_data.monitor_index,
+                    peak: Arc::clone(&peak),
                 });
 
                 let stream = StreamData {
                     data,
                     peak: 0,
+                    peak_cell: peak,
                     peak_time: glib::monotonic_time() as u64,
                 };
 
@@ -252,31 +231,6 @@ impl Pulse {
             StreamType::SinkInput => self.sink_inputs.remove(&index),
         };
     }
-
-    fn update_peak(&mut self, t: StreamType, index: u32, peak: u32, now: u64) {
-        let entry = match t {
-            StreamType::Sink => self.sinks.get_mut(&index),
-            StreamType::SinkInput => self.sink_inputs.get_mut(&index),
-        };
-
-        if let Some(entry) = entry {
-            entry.peak = types::apply_peak_floor(entry.peak, peak);
-            entry.peak_time = now;
-        }
-    }
-
-    /// Immediately zero the peak for a stream (e.g., when the monitor stream is suspended).
-    fn zero_peak(&mut self, t: StreamType, index: u32, now: u64) {
-        let entry = match t {
-            StreamType::Sink => self.sinks.get_mut(&index),
-            StreamType::SinkInput => self.sink_inputs.get_mut(&index),
-        };
-
-        if let Some(entry) = entry {
-            entry.peak = 0;
-            entry.peak_time = now;
-        }
-    }
 }
 
 // Clean up the audio thread when the controller goes away.
@@ -291,5 +245,73 @@ impl Drop for Pulse {
 impl Default for Pulse {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pulse::types::{MeterData, TxStreamData};
+
+    fn meter(index: u32) -> TxStreamData {
+        TxStreamData {
+            data: MeterData {
+                t: StreamType::Sink,
+                index,
+                ..Default::default()
+            },
+            monitor_index: index + 1,
+        }
+    }
+
+    #[test]
+    fn a_peak_written_by_the_audio_thread_reaches_the_cache() {
+        let mut pulse = Pulse::new();
+        // Keep both halves: update() answers a new stream with an OpenMonitor.
+        let (_cmd_rx, msg_tx) = pulse.thread_halves.take().unwrap();
+
+        msg_tx
+            .send(TxMessage::StreamUpdate(
+                StreamType::Sink,
+                Box::new(meter(7)),
+            ))
+            .unwrap();
+        assert!(pulse.update());
+
+        let cell = pulse.get_sinks()[&7].peak_cell.clone();
+        assert_eq!(pulse.get_sinks()[&7].peak, 0);
+
+        // What the monitor read callback does on the audio thread.
+        cell.fetch_max(1234, Ordering::Relaxed);
+        assert!(pulse.update());
+        assert_eq!(pulse.get_sinks()[&7].peak, 1234);
+    }
+
+    #[test]
+    fn a_removed_stream_asks_for_its_monitor_back() {
+        let mut pulse = Pulse::new();
+        let (cmd_rx, msg_tx) = pulse.thread_halves.take().unwrap();
+
+        msg_tx
+            .send(TxMessage::StreamUpdate(
+                StreamType::Sink,
+                Box::new(meter(7)),
+            ))
+            .unwrap();
+        pulse.update();
+        assert!(matches!(
+            cmd_rx.recv().unwrap(),
+            Command::OpenMonitor { index: 7, .. }
+        ));
+
+        msg_tx
+            .send(TxMessage::StreamRemove(StreamType::Sink, 7))
+            .unwrap();
+        pulse.update();
+        assert!(matches!(
+            cmd_rx.recv().unwrap(),
+            Command::CloseMonitor { index: 7, .. }
+        ));
+        assert!(pulse.get_sinks().is_empty());
     }
 }
