@@ -286,8 +286,6 @@ impl Owner {
     // --- Introspection ---
 
     fn fetch_all(&mut self) {
-        self.refresh_server();
-
         let tx = self.msg_tx.clone();
         self.with_locked(|ctx| {
             ctx.introspect().get_sink_info_list(move |res| {
@@ -296,6 +294,7 @@ impl Owner {
                 }
             });
         });
+        self.refresh_server();
 
         let tx = self.msg_tx.clone();
         self.with_locked(|ctx| {

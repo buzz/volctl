@@ -42,6 +42,8 @@ pub struct Pulse {
     pub default_sink: u32,
     pub active_sink: u32,
 
+    default_sink_name: Option<String>,
+
     sinks: HashMap<u32, StreamData>,
     sink_inputs: HashMap<u32, StreamData>,
 }
@@ -61,6 +63,7 @@ impl Pulse {
             error: None,
             default_sink: u32::MAX,
             active_sink: u32::MAX,
+            default_sink_name: None,
             sinks: HashMap::new(),
             sink_inputs: HashMap::new(),
         }
@@ -184,18 +187,35 @@ impl Pulse {
     // --- Private internal logic ---
 
     fn update_default(&mut self, sink_name: String) {
-        for (i, v) in &self.sinks {
-            if v.data.name == sink_name {
-                self.default_sink = *i;
-                self.active_sink = *i;
-                break;
-            }
-        }
+        self.default_sink_name = Some(sink_name);
+        self.resolve_default();
+    }
+
+    /// Which sink the tray icon, the wheel and the OSD should act on.
+    ///
+    /// The name and the list arrive as two messages, in whichever order the
+    /// server answers, so the pair is recomputed on every change to either side
+    /// instead of being matched once. An unresolved index is `u32::MAX`, which
+    /// every lookup reads as "no sink", so a single-shot match used to leave the
+    /// tray dead for the life of the process.
+    fn resolve_default(&mut self) {
+        self.default_sink = self
+            .default_sink_name
+            .as_deref()
+            .and_then(|name| {
+                self.sinks
+                    .iter()
+                    .find(|(_, v)| v.data.name == name)
+                    .map(|(i, _)| *i)
+            })
+            .unwrap_or(u32::MAX);
+        self.active_sink = self.default_sink;
     }
 
     fn update_stream(&mut self, t: StreamType, stream_data: TxStreamData) {
         let data = stream_data.data;
         let index = data.index;
+        let is_sink = matches!(t, StreamType::Sink);
 
         let entry = match t {
             StreamType::Sink => self.sinks.get_mut(&index),
@@ -226,15 +246,24 @@ impl Pulse {
                 };
             }
         }
+
+        if is_sink {
+            self.resolve_default();
+        }
     }
 
     fn remove_stream(&mut self, t: StreamType, index: u32) {
         self.send(Command::CloseMonitor { t, index });
 
         match t {
-            StreamType::Sink => self.sinks.remove(&index),
-            StreamType::SinkInput => self.sink_inputs.remove(&index),
-        };
+            StreamType::Sink => {
+                self.sinks.remove(&index);
+                self.resolve_default();
+            }
+            StreamType::SinkInput => {
+                self.sink_inputs.remove(&index);
+            }
+        }
     }
 }
 
@@ -318,5 +347,109 @@ mod tests {
             Command::CloseMonitor { index: 7, .. }
         ));
         assert!(pulse.get_sinks().is_empty());
+    }
+
+    fn sink(index: u32, name: &str) -> TxStreamData {
+        TxStreamData {
+            data: MeterData {
+                t: StreamType::Sink,
+                index,
+                name: name.into(),
+                ..Default::default()
+            },
+            monitor_index: index,
+        }
+    }
+
+    #[test]
+    fn the_default_name_can_arrive_before_the_list() {
+        let mut pulse = Pulse::new();
+        let (_cmd_rx, msg_tx) = pulse.thread_halves.take().unwrap();
+
+        msg_tx
+            .send(TxMessage::DefaultSinkName("out.52".into()))
+            .unwrap();
+        msg_tx
+            .send(TxMessage::StreamUpdate(
+                StreamType::Sink,
+                Box::new(sink(52, "out.52")),
+            ))
+            .unwrap();
+        pulse.update();
+
+        assert_eq!(pulse.active_sink, 52);
+        assert_eq!(pulse.default_sink, 52);
+    }
+
+    #[test]
+    fn the_default_name_can_arrive_after_the_list() {
+        let mut pulse = Pulse::new();
+        let (_cmd_rx, msg_tx) = pulse.thread_halves.take().unwrap();
+
+        msg_tx
+            .send(TxMessage::StreamUpdate(
+                StreamType::Sink,
+                Box::new(sink(52, "out.52")),
+            ))
+            .unwrap();
+        msg_tx
+            .send(TxMessage::DefaultSinkName("out.52".into()))
+            .unwrap();
+        pulse.update();
+
+        assert_eq!(pulse.active_sink, 52);
+    }
+
+    #[test]
+    fn a_default_sink_the_list_does_not_have_stays_unresolved() {
+        let mut pulse = Pulse::new();
+        let (_cmd_rx, msg_tx) = pulse.thread_halves.take().unwrap();
+
+        msg_tx
+            .send(TxMessage::StreamUpdate(
+                StreamType::Sink,
+                Box::new(sink(52, "out.52")),
+            ))
+            .unwrap();
+        msg_tx
+            .send(TxMessage::DefaultSinkName("somewhere.else".into()))
+            .unwrap();
+        pulse.update();
+
+        assert_eq!(pulse.active_sink, u32::MAX);
+    }
+
+    #[test]
+    fn the_active_sink_follows_the_server() {
+        let mut pulse = Pulse::new();
+        let (_cmd_rx, msg_tx) = pulse.thread_halves.take().unwrap();
+
+        for (index, name) in [(52, "out.52"), (53, "out.53")] {
+            msg_tx
+                .send(TxMessage::StreamUpdate(
+                    StreamType::Sink,
+                    Box::new(sink(index, name)),
+                ))
+                .unwrap();
+        }
+        msg_tx
+            .send(TxMessage::DefaultSinkName("out.52".into()))
+            .unwrap();
+        pulse.update();
+        assert_eq!(pulse.active_sink, 52);
+
+        msg_tx
+            .send(TxMessage::DefaultSinkName("out.53".into()))
+            .unwrap();
+        pulse.update();
+        assert_eq!(pulse.active_sink, 53);
+
+        // A sink that disappears takes the default with it, until the server
+        // names a new one.
+        msg_tx
+            .send(TxMessage::StreamRemove(StreamType::Sink, 53))
+            .unwrap();
+        pulse.update();
+        assert_eq!(pulse.active_sink, u32::MAX);
     }
 }
