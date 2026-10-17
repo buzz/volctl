@@ -1,5 +1,8 @@
 pub const APP_ID: &str = "org.volctl";
 
+/// How PulseAudio and PipeWire label us to the user.
+pub const PULSE_APP_NAME: &str = "volctl";
+
 /// Default external mixer command
 pub const DEFAULT_MIXER_CMD: &str = "pavucontrol";
 
