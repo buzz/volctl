@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -99,7 +100,8 @@ impl Owner {
     ///
     /// The state callback runs on the PulseAudio thread, so it only flags the
     /// change on a condvar: it must not borrow the context or the mainloop,
-    /// which this thread holds while it waits.
+    /// which this thread holds while it waits. Its locks tolerate poisoning,
+    /// because a panic there would be an abort inside a C callback.
     fn await_ready(&self) -> Result<(), PulseError> {
         let woken = Arc::new(std::sync::Mutex::new(false));
         let cvar = Arc::new(std::sync::Condvar::new());
@@ -109,7 +111,7 @@ impl Owner {
             let (flag, cvar) = (Arc::clone(&woken), Arc::clone(&cvar));
 
             ctx.set_state_callback(Some(Box::new(move || {
-                *flag.lock().unwrap() = true;
+                *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
                 cvar.notify_all();
             })));
 
@@ -143,7 +145,7 @@ impl Owner {
                     break Err(PulseError::SessionTerminated);
                 }
                 _ => {
-                    let mut flag = woken.lock().unwrap();
+                    let mut flag = woken.lock().unwrap_or_else(PoisonError::into_inner);
                     if !*flag {
                         let (guard, timed_out) = cvar
                             .wait_timeout(flag, Duration::from_millis(100))

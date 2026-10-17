@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{
@@ -88,13 +89,22 @@ pub fn create_monitor_stream(
             let Some(stream_rc) = stream_weak.upgrade() else {
                 return;
             };
-            monitor_read_callback(
-                &mut stream_rc.borrow_mut(),
-                t,
-                stream_index,
-                &tx_read,
-                &vu_enabled,
-            );
+            // libpulse calls this from C, so a panic cannot unwind through it:
+            // the runtime aborts the process instead. Nothing in the peak path
+            // is worth dying for, so stop the unwind here and log.
+            if catch_unwind(AssertUnwindSafe(|| {
+                monitor_read_callback(
+                    &mut stream_rc.borrow_mut(),
+                    t,
+                    stream_index,
+                    &tx_read,
+                    &vu_enabled,
+                );
+            }))
+            .is_err()
+            {
+                tracing::error!(?t, stream_index, "panic in monitor read callback");
+            }
         })));
 
         // Setup suspended callback: when the stream is suspended (e.g., the
@@ -123,8 +133,10 @@ pub fn create_monitor_stream(
         let mut ml = mainloop.borrow_mut();
         ml.lock();
         let res = stream_mut.connect_record(source.as_deref(), Some(&attr), flags);
-        ml.unlock();
+        // End the borrow before releasing the lock: the read callback takes the
+        // same RefCell, and it may fire as soon as PulseAudio is unlocked.
         drop(stream_mut);
+        ml.unlock();
 
         if res.is_err() {
             teardown_monitor_stream(mainloop, stream);
