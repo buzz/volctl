@@ -9,6 +9,7 @@ use gtk::gio;
 use gtk::subclass::prelude::GtkApplicationImpl;
 use ksni::blocking::Handle;
 
+use crate::constants::{SETTINGS_PATH, SETTINGS_SCHEMA_KEY};
 use crate::pulse::Pulse;
 use crate::ui::osd::OsdController;
 use crate::ui::utils::{DisplayType, get_display_type};
@@ -56,7 +57,7 @@ impl GtkApplicationImpl for Application {}
 impl Default for Application {
     fn default() -> Self {
         let pulse_instance = Pulse::new();
-        let settings = gio::Settings::with_path("apps.volctl", "/apps/volctl/");
+        let settings = gio::Settings::with_path(SETTINGS_SCHEMA_KEY, SETTINGS_PATH);
 
         #[cfg(feature = "x11")]
         #[allow(unused_assignments)] // initial None is overwritten in the X11 arm
