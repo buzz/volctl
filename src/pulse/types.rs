@@ -151,7 +151,13 @@ impl Dirty {
     pub fn mark(&self, t: StreamType, index: u32, kind: Kind) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let was_empty = entries.is_empty();
-        entries.insert((t, index), kind);
+        // Once a stream is known gone it stays gone in this batch. A change that
+        // the server sent before it noticed the removal must not turn the entry
+        // back into a re-read: the re-read finds nothing and the row outlives
+        // the stream.
+        if !matches!(entries.get(&(t, index)), Some(Kind::Gone)) {
+            entries.insert((t, index), kind);
+        }
         was_empty
     }
 
@@ -290,6 +296,17 @@ mod tests {
         dirty.mark(StreamType::Sink, 1, Kind::Changed);
         dirty.mark(StreamType::Sink, 1, Kind::Gone);
         assert_eq!(dirty.take().0, vec![((StreamType::Sink, 1), Kind::Gone)]);
+    }
+
+    #[test]
+    fn a_removal_survives_a_change_that_was_already_on_its_way() {
+        let dirty = Dirty::new();
+        assert!(dirty.mark(StreamType::SinkInput, 1, Kind::Gone));
+        assert!(!dirty.mark(StreamType::SinkInput, 1, Kind::Changed));
+        assert_eq!(
+            dirty.take().0,
+            vec![((StreamType::SinkInput, 1), Kind::Gone)]
+        );
     }
 
     #[test]
