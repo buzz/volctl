@@ -27,6 +27,7 @@ use libpulse::volume::ChannelVolumes;
 
 use super::monitor;
 use super::types::{Command, Dirty, Kind, MeterData, StreamType, TxMessage, TxStreamData};
+use crate::constants::APP_NAME;
 use crate::errors::PulseError;
 
 /// How long the audio thread waits for the context to leave the connecting
@@ -73,10 +74,7 @@ impl Owner {
     ) -> Result<Self, PulseError> {
         let mut proplist = Proplist::new().ok_or(PulseError::ContextInit)?;
         proplist
-            .set_str(
-                properties::APPLICATION_NAME,
-                crate::constants::PULSE_APP_NAME,
-            )
+            .set_str(properties::APPLICATION_NAME, APP_NAME)
             .map_err(|_| PulseError::ContextInit)?;
 
         let mainloop = Rc::new(RefCell::new(
@@ -86,12 +84,8 @@ impl Owner {
         // libpulse names the client after this argument and lets it win over the
         // proplist entry above, so both have to agree.
         let context = Rc::new(RefCell::new(
-            Context::new_with_proplist(
-                &*mainloop.borrow(),
-                crate::constants::PULSE_APP_NAME,
-                &proplist,
-            )
-            .ok_or(PulseError::ContextInit)?,
+            Context::new_with_proplist(&*mainloop.borrow(), APP_NAME, &proplist)
+                .ok_or(PulseError::ContextInit)?,
         ));
 
         let mut owner = Owner {

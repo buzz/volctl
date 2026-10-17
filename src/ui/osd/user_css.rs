@@ -6,6 +6,8 @@ use glib::prelude::*;
 use gtk::gio::{self, FileMonitorEvent};
 use gtk::prelude::*;
 
+use crate::constants::APP_NAME;
+
 const FILE_NAME: &str = "osd.css";
 
 static ONCE: Once = Once::new();
@@ -14,7 +16,7 @@ static RELOAD: Mutex<Option<glib::SourceId>> = Mutex::new(None);
 /// Load `~/.config/volctl/osd.css` at user priority and reload it on change.
 pub fn init() {
     ONCE.call_once(|| {
-        let dir = glib::user_config_dir().join("volctl");
+        let dir = glib::user_config_dir().join(APP_NAME);
         let path = dir.join(FILE_NAME);
 
         let provider = gtk::CssProvider::new();

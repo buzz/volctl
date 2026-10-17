@@ -2,7 +2,7 @@ use async_channel::Sender;
 use ksni::{Category, MenuItem, OfflineReason, Orientation, ToolTip, Tray, menu::StandardItem};
 use tracing;
 
-use crate::constants::MAX_NATURAL_VOL;
+use crate::constants::{APP_NAME, MAX_NATURAL_VOL};
 
 pub enum TrayMessage {
     About,
@@ -38,12 +38,12 @@ impl Tray for VolctlTray {
     }
 
     fn title(&self) -> String {
-        "volctl".into()
+        APP_NAME.into()
     }
 
     // On some system trays, `Tray::id` is a required property to avoid unexpected behaviors
     fn id(&self) -> String {
-        "volctl".into()
+        APP_NAME.into()
     }
 
     fn tool_tip(&self) -> ToolTip {
