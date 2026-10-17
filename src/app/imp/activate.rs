@@ -50,12 +50,9 @@ impl ApplicationImpl for Application {
 
 impl Application {
     fn init_pulse(&self) {
-        // Connect to PulseAudio
-        if let Err(e) = self.pulse.borrow_mut().connect() {
-            tracing::error!(error = %e, "Failed to connect PulseAudio");
-            show_error(&e);
-            return;
-        }
+        // The audio thread connects on its own; a failure reaches the UI through
+        // Application::update, which shows it once.
+        self.pulse.borrow_mut().start();
 
         // Periodically update widgets from PulseAudio
         let app = self.obj();

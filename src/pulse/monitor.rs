@@ -12,31 +12,26 @@ use libpulse::mainloop::threaded::Mainloop;
 use libpulse::sample::{Format, Spec};
 use libpulse::stream::{FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream};
 
-use super::types::{StreamType, calculate_peak};
+use super::types::{StreamType, TxMessage, calculate_peak};
 use crate::constants::PEAKS_RATE;
 use crate::errors::PulseError;
-
-/// Message types sent from the PulseAudio thread to the main thread.
-pub enum TxMessage {
-    DefaultSinkName(String),
-    StreamUpdate(StreamType, Box<super::types::TxStreamData>),
-    StreamRemove(StreamType, u32),
-    Peak(StreamType, u32, u32),
-    /// Sent when a monitor stream is suspended (e.g., the audio app paused/stopped).
-    /// Triggers immediate peak decay to zero for the affected stream.
-    PeakZero(StreamType, u32),
-}
 
 /// Create a monitor stream for peak detection on a given sink or sink input.
 pub fn create_monitor_stream(
     context: &RefCell<Context>,
     mainloop: &RefCell<Mainloop>,
     t: StreamType,
-    source: Option<&str>,
     stream_index: u32,
+    monitor_index: u32,
     tx: &Sender<TxMessage>,
     vu_enabled: &Arc<AtomicBool>,
 ) -> Result<Rc<RefCell<Stream>>, PulseError> {
+    // A sink is recorded from its monitor source, addressed by index; a sink
+    // input is attached to itself with set_monitor_stream below.
+    let source = match t {
+        StreamType::Sink => Some(monitor_index.to_string()),
+        StreamType::SinkInput => None,
+    };
     let attr = BufferAttr {
         // The spec below is 144 Hz mono f32, so one 4 byte fragment is exactly
         // one sample and one peak per callback.
@@ -57,16 +52,22 @@ pub fn create_monitor_stream(
     }
 
     let stream = {
-        let mut ctx = context.borrow_mut();
-        match Stream::new(&mut ctx, "Peak Detect", &spec, None) {
-            Some(s) => Rc::new(RefCell::new(s)),
-            None => return Err(PulseError::StreamCreation),
-        }
+        let mut ml = mainloop.borrow_mut();
+        ml.lock();
+        let created = Stream::new(&mut context.borrow_mut(), "Peak Detect", &spec, None);
+        ml.unlock();
+        created
     };
+    let Some(stream) = stream else {
+        return Err(PulseError::StreamCreation);
+    };
+    let stream = Rc::new(RefCell::new(stream));
 
     {
         let mut stream_mut = stream.borrow_mut();
         if t == StreamType::SinkInput && stream_mut.set_monitor_stream(stream_index).is_err() {
+            drop(stream_mut);
+            teardown_monitor_stream(mainloop, stream);
             return Err(PulseError::StreamCreation);
         }
 
@@ -103,17 +104,13 @@ pub fn create_monitor_stream(
             let _ = tx_suspend.send(TxMessage::PeakZero(t, stream_index));
         })));
 
-        let mut mainloop = mainloop.borrow_mut();
-        mainloop.lock();
-
         // Build flags: always use DONT_MOVE, ADJUST_LATENCY, PEAK_DETECT.
         // For sink inputs, add DONT_INHIBIT_AUTO_SUSPEND so PA can auto-suspend
         // the monitor stream when the app is idle (saves CPU).
         //
-        // NOTE: We don't use START_CORKED here. When VU is disabled, we skip
-        // setting the read callback, which already prevents any peak processing.
-        // Using START_CORKED would require tracking uncork timing vs stream READY
-        // state transitions, which is fragile.
+        // NOTE: No START_CORKED here. A stream created while VU is off reads and
+        // discards its data, and Command::SetVu corks it from then on. Starting
+        // corked would mean tracking an uncork against the READY transition.
         let flags = StreamFlagSet::DONT_MOVE
             | StreamFlagSet::ADJUST_LATENCY
             | StreamFlagSet::PEAK_DETECT
@@ -123,36 +120,42 @@ pub fn create_monitor_stream(
                 StreamFlagSet::empty()
             };
 
-        let res = stream_mut.connect_record(source, Some(&attr), flags);
-
-        mainloop.unlock();
+        let mut ml = mainloop.borrow_mut();
+        ml.lock();
+        let res = stream_mut.connect_record(source.as_deref(), Some(&attr), flags);
+        ml.unlock();
+        drop(stream_mut);
 
         if res.is_err() {
+            teardown_monitor_stream(mainloop, stream);
             return Err(PulseError::StreamCreation);
         }
     }
-
     Ok(stream)
 }
 
-/// Clear the callbacks PulseAudio may still invoke for this stream, then
-/// disconnect it. The binding does not drop closures it was handed, and the C
-/// pa_stream can outlive the Rust wrapper, so this must run while the wrapper is
-/// still alive.
-pub fn teardown_monitor_stream(mainloop: &RefCell<Mainloop>, stream: &Rc<RefCell<Stream>>) {
+/// Retire a monitor stream: drop the callbacks libpulse may still be invoking,
+/// disconnect, and release the last reference.
+///
+/// All of it under the mainloop lock, and the drop in particular: the binding's
+/// `Drop` calls `pa_stream_unref` without taking the lock, so letting the last
+/// `Rc` die outside it frees the stream's callback queue while the PulseAudio
+/// thread may be pushing onto it. That is the `pa_queue_push` assertion.
+pub fn teardown_monitor_stream(mainloop: &RefCell<Mainloop>, stream: Rc<RefCell<Stream>>) {
     let mut ml = mainloop.borrow_mut();
-    // Lock before borrowing: the read callback borrows the same RefCell on the
-    // PulseAudio thread.
     ml.lock();
-    let stream = &mut *stream.borrow_mut();
 
-    stream.set_read_callback(None);
-    stream.set_suspended_callback(None);
+    {
+        let mut stream = stream.borrow_mut();
+        stream.set_read_callback(None);
+        stream.set_suspended_callback(None);
 
-    if stream.get_state().is_good() {
-        let _ = stream.disconnect();
+        if stream.get_state().is_good() {
+            let _ = stream.disconnect();
+        }
     }
 
+    drop(stream);
     ml.unlock();
 }
 
@@ -200,9 +203,9 @@ fn monitor_read_callback(
 /// When disabled, streams are corked (stops data flow) but the read
 /// callback stays installed. Removing and re-adding the callback breaks
 /// PulseAudio's PEAK_DETECT state, causing peaks to stop updating.
-pub fn set_vu_enabled(
+pub fn set_vu_enabled<'a>(
     mainloop: &RefCell<Mainloop>,
-    streams: &mut [Rc<RefCell<Stream>>],
+    streams: impl Iterator<Item = &'a Rc<RefCell<Stream>>>,
     enabled: bool,
 ) {
     let mut mainloop = mainloop.borrow_mut();
@@ -213,17 +216,20 @@ pub fn set_vu_enabled(
         // Only operate on streams that are fully connected (READY).
         // Streams in CREATING state will be handled when they transition.
         if monitor.get_state() == StreamState::Ready {
+            // No completion callback: one would hand libpulse a pointer into
+            // this stream's wrapper, to be called whenever the operation ends,
+            // including after the wrapper is gone. We don't need to know.
             if enabled {
                 // Uncork to resume data flow. The read callback is already
                 // installed from stream creation and stays active.
                 if monitor.is_corked().unwrap_or(false) {
-                    let _ = monitor.uncork(Some(Box::new(move |_| {})));
+                    let _ = monitor.uncork(None);
                 }
             } else {
                 // Cork to stop data flow. The callback stays installed
                 // so PEAK_DETECT state is preserved.
                 if !monitor.is_corked().unwrap_or(true) {
-                    let _ = monitor.cork(Some(Box::new(move |_| {})));
+                    let _ = monitor.cork(None);
                 }
             }
         }

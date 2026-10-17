@@ -1,7 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use libpulse::stream::Stream;
 use libpulse::volume::ChannelVolumes;
 
 use crate::constants::{MAX_NATURAL_VOL, MAX_SCALE_VOL, MAX_VOL_SCALE, PEAKS_RATE};
@@ -41,9 +37,55 @@ pub struct StreamData {
     pub peak: u32,
     /// Monotonic time (ms) when `peak` was last updated. Used for smooth decay.
     pub peak_time: u64,
-    pub monitor_index: u32,
-    /// Monitor stream connection, kept alive by this Rc.
-    pub monitor: Rc<RefCell<Stream>>,
+}
+
+/// Messages from the audio thread to the GTK thread.
+pub enum TxMessage {
+    DefaultSinkName(String),
+    StreamUpdate(StreamType, Box<TxStreamData>),
+    StreamRemove(StreamType, u32),
+    Peak(StreamType, u32, u32),
+    /// Sent when a monitor stream is suspended (e.g., the monitored audio app paused/stopped).
+    /// Triggers immediate peak decay to zero for the affected stream.
+    PeakZero(StreamType, u32),
+    /// The audio thread could not reach the server; carries the reason.
+    ConnectFailed(String),
+}
+
+/// Messages from the GTK thread to the audio thread.
+///
+/// These are the only way to reach a PulseAudio object, which keeps every
+/// libpulse call on the single thread that owns them.
+pub enum Command {
+    SetVolume {
+        t: StreamType,
+        index: u32,
+        volumes: ChannelVolumes,
+    },
+    SetMuted {
+        t: StreamType,
+        index: u32,
+        mute: bool,
+    },
+    OpenMonitor {
+        t: StreamType,
+        index: u32,
+        /// Monitor source of a sink, or the sink a sink input plays into.
+        monitor_index: u32,
+    },
+    CloseMonitor {
+        t: StreamType,
+        index: u32,
+    },
+    /// Re-read one stream; queued by the subscription callback, which runs on
+    /// the PulseAudio thread and may not touch the context itself.
+    Refresh {
+        t: StreamType,
+        index: u32,
+    },
+    RefreshServer,
+    SetVu(bool),
+    Quit,
 }
 
 // --- Peak helpers ---

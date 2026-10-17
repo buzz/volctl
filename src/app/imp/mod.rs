@@ -55,7 +55,7 @@ impl GtkApplicationImpl for Application {}
 
 impl Default for Application {
     fn default() -> Self {
-        let pulse_instance = Pulse::new().expect("Failed to create PulseAudio controller");
+        let pulse_instance = Pulse::new();
         let settings = gio::Settings::with_path("apps.volctl", "/apps/volctl/");
 
         #[cfg(feature = "x11")]

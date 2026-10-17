@@ -3,6 +3,7 @@ use gtk::prelude::SettingsExt;
 use gtk::{gio, prelude::WidgetExt};
 
 use crate::constants::{APP_ID, SETTINGS_USE_SYMBOLIC_ICONS, SETTINGS_VU_ENABLED};
+use crate::ui::dialog::show_error;
 
 mod imp;
 mod tray_callbacks;
@@ -23,6 +24,11 @@ impl Application {
     /// Process updates from `PulseAudio`
     fn update(&self) {
         let imp = self.imp();
+
+        // A failed connection is reported once and then forgotten.
+        if let Some(e) = imp.pulse.borrow_mut().take_error() {
+            show_error(&e);
+        }
 
         // Process incoming PulseAudio messages (needs mutable borrow).
         let received = {
