@@ -225,6 +225,12 @@ impl Pulse {
         match entry {
             Some(stream) => stream.data = data,
             None => {
+                tracing::debug!(
+                    ?t,
+                    index,
+                    rows = self.sinks.len() + self.sink_inputs.len(),
+                    "stream added to the cache"
+                );
                 let peak = Arc::new(AtomicU32::new(0));
                 self.send(Command::OpenMonitor {
                     t,
@@ -253,6 +259,7 @@ impl Pulse {
     }
 
     fn remove_stream(&mut self, t: StreamType, index: u32) {
+        tracing::debug!(?t, index, "stream dropped from the cache");
         self.send(Command::CloseMonitor { t, index });
 
         match t {

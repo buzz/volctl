@@ -232,6 +232,7 @@ impl Owner {
                     }
                     _ => false,
                 };
+                tracing::debug!(?facility, ?operation, index, first, "pulse event");
                 if first {
                     let _ = cmd.send(Command::Drain);
                 }
@@ -242,6 +243,7 @@ impl Owner {
     /// Looks at everything the server reported since the last pass.
     fn drain_dirty(&mut self) {
         let (entries, server) = self.dirty.take();
+        tracing::debug!(?entries, server, "drain");
 
         if server {
             self.refresh_server();
@@ -411,6 +413,7 @@ impl Owner {
         ) {
             Ok(stream) => {
                 self.monitors.insert(key, stream);
+                tracing::debug!(?t, index, held = self.monitors.len(), "open monitor");
             }
             Err(e) => {
                 // The row stays in the list, only its meter goes dark.
@@ -422,7 +425,15 @@ impl Owner {
     fn close_monitor(&mut self, t: StreamType, index: u32) {
         // The map gives up the only strong reference, so the stream is freed
         // here, under the lock, rather than whenever a borrow happens to end.
-        if let Some(stream) = self.monitors.remove(&(t, index)) {
+        let stream = self.monitors.remove(&(t, index));
+        tracing::debug!(
+            ?t,
+            index,
+            found = stream.is_some(),
+            held = self.monitors.len(),
+            "close monitor"
+        );
+        if let Some(stream) = stream {
             monitor::teardown_monitor_stream(&self.mainloop, stream);
         }
     }

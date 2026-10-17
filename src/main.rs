@@ -25,11 +25,22 @@ const M_ARENA_MAX: i32 = -8;
 // Two: enough that the GTK and PulseAudio threads do not share one lock.
 const ARENA_MAX: i32 = 2;
 
+/// Quiet by default; `VOLCTL_LOG=debug` (or `trace`) turns on the pulse thread's
+/// lifecycle log, which is how a monitor stream that outlived its stream gets
+/// traced on a machine that can't be reproduced in a lab.
+fn log_level() -> tracing::Level {
+    match std::env::var("VOLCTL_LOG").as_deref() {
+        Ok("trace") => tracing::Level::TRACE,
+        Ok("debug") => tracing::Level::DEBUG,
+        _ => tracing::Level::INFO,
+    }
+}
+
 fn main() -> gtk::glib::ExitCode {
     // Before any thread or allocation exists. No-op on non-glibc.
     unsafe { mallopt(M_ARENA_MAX, ARENA_MAX) };
 
-    tracing_subscriber::fmt().init();
+    tracing_subscriber::fmt().with_max_level(log_level()).init();
 
     gtk::init().expect("Failed to initialize GTK.");
 
