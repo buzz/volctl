@@ -142,17 +142,25 @@ pub fn teardown_monitor_stream(mainloop: &RefCell<Mainloop>, stream: Rc<RefCell<
     let mut ml = mainloop.borrow_mut();
     ml.lock();
 
+    let state;
+    let disconnected;
+    let strong = Rc::strong_count(&stream);
     {
         let mut stream = stream.borrow_mut();
         stream.set_read_callback(None);
-
-        if stream.get_state().is_good() {
-            let _ = stream.disconnect();
-        }
+        state = stream.get_state();
+        disconnected = state.is_good().then(|| stream.disconnect());
     }
 
     drop(stream);
     ml.unlock();
+
+    // The server object outliving a clean teardown was bug #24: if this ever
+    // disagrees with `pactl list source-outputs`, the destroy never reached the
+    // daemon and the answer is in the two values below.
+    // strong must be 1: anything higher means another owner kept the pa_stream
+    // alive past the map entry, so unref never reached the daemon's destroy.
+    tracing::debug!(?state, ?disconnected, strong, "tore monitor stream down");
 }
 
 /// Standalone callback logic for monitors.
