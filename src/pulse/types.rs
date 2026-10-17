@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use libpulse::volume::ChannelVolumes;
 
@@ -103,15 +106,69 @@ pub enum Command {
         t: StreamType,
         index: u32,
     },
-    /// Re-read one stream; queued by the subscription callback, which runs on
-    /// the PulseAudio thread and may not touch the context itself.
-    Refresh {
-        t: StreamType,
-        index: u32,
-    },
-    RefreshServer,
+    /// The dirty set has work. Sent on the empty-to-non-empty transition only,
+    /// so a burst of server events costs one of these rather than one per event.
+    Drain,
     SetVu(bool),
     Quit,
+}
+
+/// One stream the server reported, and what it did to it.
+pub type DirtyEntry = ((StreamType, u32), Kind);
+
+/// What the server told us about a stream since the audio thread last looked.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Re-read it.
+    Changed,
+    /// It is gone.
+    Gone,
+}
+
+/// Server changes waiting to be looked at.
+///
+/// The subscription callback runs on PulseAudio's thread once per event, so the
+/// obvious shape -- a command per event -- puts an unbounded queue in front of a
+/// server that can change its mind a thousand times a second, and costs one
+/// introspection round trip per event. Keeping the work as a set bounds what can
+/// wait by the number of streams on the server, and collapses a burst into one
+/// re-read per stream.
+pub struct Dirty {
+    entries: Mutex<HashMap<(StreamType, u32), Kind>>,
+    server: AtomicBool,
+}
+
+impl Dirty {
+    pub fn new() -> Self {
+        Dirty {
+            entries: Mutex::new(HashMap::new()),
+            server: AtomicBool::new(false),
+        }
+    }
+
+    /// Records one stream. Returns true when the audio thread is not already
+    /// about to look, which is the case for the first event after a drain.
+    pub fn mark(&self, t: StreamType, index: u32, kind: Kind) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_empty = entries.is_empty();
+        entries.insert((t, index), kind);
+        was_empty
+    }
+
+    /// Records a server change. Same rule as [`Dirty::mark`].
+    pub fn mark_server(&self) -> bool {
+        !self.server.swap(true, Ordering::Relaxed)
+    }
+
+    /// Takes everything pending, leaving the set empty for the next event.
+    pub fn take(&self) -> (Vec<DirtyEntry>, bool) {
+        let entries =
+            std::mem::take(&mut *self.entries.lock().unwrap_or_else(PoisonError::into_inner));
+        (
+            entries.into_iter().collect(),
+            self.server.swap(false, Ordering::Relaxed),
+        )
+    }
 }
 
 // --- Peak helpers ---
@@ -206,5 +263,41 @@ mod tests {
 
         // Nothing moves, so nothing asks for a redraw.
         assert!(!s.poll_peak(2_500_000));
+    }
+
+    #[test]
+    fn a_burst_of_events_costs_one_wakeup() {
+        let dirty = Dirty::new();
+        assert!(dirty.mark(StreamType::Sink, 1, Kind::Changed));
+        for _ in 0..64 {
+            assert!(!dirty.mark(StreamType::Sink, 1, Kind::Changed));
+            assert!(!dirty.mark(StreamType::SinkInput, 2, Kind::Gone));
+        }
+
+        let (entries, server) = dirty.take();
+        assert_eq!(entries.len(), 2);
+        assert!(!server);
+        assert!(entries.contains(&((StreamType::Sink, 1), Kind::Changed)));
+        assert!(entries.contains(&((StreamType::SinkInput, 2), Kind::Gone)));
+
+        // Empty again, so the next event has to ask for attention itself.
+        assert!(dirty.mark(StreamType::Sink, 3, Kind::Changed));
+    }
+
+    #[test]
+    fn the_last_event_for_a_stream_wins() {
+        let dirty = Dirty::new();
+        dirty.mark(StreamType::Sink, 1, Kind::Changed);
+        dirty.mark(StreamType::Sink, 1, Kind::Gone);
+        assert_eq!(dirty.take().0, vec![((StreamType::Sink, 1), Kind::Gone)]);
+    }
+
+    #[test]
+    fn server_changes_wake_once_too() {
+        let dirty = Dirty::new();
+        assert!(dirty.mark_server());
+        assert!(!dirty.mark_server());
+        assert!(dirty.take().1);
+        assert!(!dirty.take().1);
     }
 }

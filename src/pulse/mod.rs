@@ -13,7 +13,7 @@ mod owner;
 pub mod types;
 
 use types::Command;
-use types::TxMessage;
+use types::{Dirty, TxMessage};
 pub use types::{MeterData, StreamData, StreamType, TxStreamData};
 
 /// The PulseAudio controller, as the GTK thread sees it.
@@ -30,8 +30,11 @@ pub struct Pulse {
     thread_halves: Option<(Receiver<Command>, Sender<TxMessage>)>,
 
     /// When false, peak monitor callbacks still read and discard audio data
-    /// (to prevent buffer overflow) but do not send TxMessage::Peak.
+    /// (to prevent buffer overflow) but do not record a peak.
     vu_enabled: Arc<AtomicBool>,
+
+    /// Where the PulseAudio thread parks server changes for the audio thread.
+    dirty: Arc<Dirty>,
 
     /// Connection failure reported by the audio thread, told to the user once.
     error: Option<PulseError>,
@@ -54,6 +57,7 @@ impl Pulse {
             msg_rx,
             thread_halves: Some((cmd_rx, msg_tx)),
             vu_enabled: Arc::new(AtomicBool::new(false)),
+            dirty: Arc::new(Dirty::new()),
             error: None,
             default_sink: u32::MAX,
             active_sink: u32::MAX,
@@ -70,10 +74,11 @@ impl Pulse {
         };
         let echo = self.cmd_tx.clone();
         let vu_enabled = Arc::clone(&self.vu_enabled);
+        let dirty = Arc::clone(&self.dirty);
 
         if let Err(e) = std::thread::Builder::new()
             .name("pulse-audio".to_owned())
-            .spawn(move || owner::run(cmd_rx, echo, msg_tx, vu_enabled))
+            .spawn(move || owner::run(cmd_rx, echo, msg_tx, vu_enabled, dirty))
         {
             tracing::error!(error = %e, "Could not start the PulseAudio thread");
             self.error = Some(PulseError::ConnectionFailed(e.to_string()));

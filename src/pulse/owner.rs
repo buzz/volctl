@@ -26,7 +26,7 @@ use libpulse::stream::Stream;
 use libpulse::volume::ChannelVolumes;
 
 use super::monitor;
-use super::types::{Command, MeterData, StreamType, TxMessage, TxStreamData};
+use super::types::{Command, Dirty, Kind, MeterData, StreamType, TxMessage, TxStreamData};
 use crate::errors::PulseError;
 
 /// How long the audio thread waits for the context to leave the connecting
@@ -40,8 +40,9 @@ pub fn run(
     cmd_tx: Sender<Command>,
     msg_tx: Sender<TxMessage>,
     vu_enabled: Arc<AtomicBool>,
+    dirty: Arc<Dirty>,
 ) {
-    match Owner::connect(cmd_tx, msg_tx.clone(), vu_enabled) {
+    match Owner::connect(cmd_tx, msg_tx.clone(), vu_enabled, dirty) {
         Ok(owner) => owner.serve(commands),
         Err(e) => {
             tracing::error!(error = %e, "PulseAudio connection failed");
@@ -57,6 +58,8 @@ struct Owner {
     cmd_tx: Sender<Command>,
     msg_tx: Sender<TxMessage>,
     vu_enabled: Arc<AtomicBool>,
+    /// What the subscription callback left behind for us to look at.
+    dirty: Arc<Dirty>,
     monitors: HashMap<(StreamType, u32), Rc<RefCell<Stream>>>,
 }
 
@@ -66,6 +69,7 @@ impl Owner {
         cmd_tx: Sender<Command>,
         msg_tx: Sender<TxMessage>,
         vu_enabled: Arc<AtomicBool>,
+        dirty: Arc<Dirty>,
     ) -> Result<Self, PulseError> {
         let mut proplist = Proplist::new().ok_or(PulseError::ContextInit)?;
         proplist
@@ -87,6 +91,7 @@ impl Owner {
             cmd_tx,
             msg_tx,
             vu_enabled,
+            dirty,
             monitors: HashMap::new(),
         };
 
@@ -194,10 +199,10 @@ impl Owner {
     /// Binds listeners to server events.
     ///
     /// The callback runs on the PulseAudio thread, where it may not touch the
-    /// context, so it only queues the introspection this thread will perform.
+    /// context, so it records what changed and lets this thread do the work.
     fn subscribe(&mut self) {
         let cmd = self.cmd_tx.clone();
-        let msg = self.msg_tx.clone();
+        let dirty = self.dirty.clone();
 
         self.with_locked(|context| {
             context.subscribe(
@@ -205,33 +210,50 @@ impl Owner {
                 |_| (),
             );
 
-            context.set_subscribe_callback(Some(Box::new(
-                move |facility, operation, index| match (facility, operation) {
-                    (Some(Facility::Server), _) => {
-                        let _ = cmd.send(Command::RefreshServer);
-                    }
+            context.set_subscribe_callback(Some(Box::new(move |facility, operation, index| {
+                // True means no wake-up is pending yet, so one command covers
+                // everything this burst brings.
+                let first = match (facility, operation) {
+                    (Some(Facility::Server), _) => dirty.mark_server(),
                     (Some(Facility::Sink), Some(Operation::Removed)) => {
-                        let _ = msg.send(TxMessage::StreamRemove(StreamType::Sink, index));
+                        dirty.mark(StreamType::Sink, index, Kind::Gone)
                     }
                     (Some(Facility::Sink), Some(_)) => {
-                        let _ = cmd.send(Command::Refresh {
-                            t: StreamType::Sink,
-                            index,
-                        });
+                        dirty.mark(StreamType::Sink, index, Kind::Changed)
                     }
                     (Some(Facility::SinkInput), Some(Operation::Removed)) => {
-                        let _ = msg.send(TxMessage::StreamRemove(StreamType::SinkInput, index));
+                        dirty.mark(StreamType::SinkInput, index, Kind::Gone)
                     }
                     (Some(Facility::SinkInput), Some(_)) => {
-                        let _ = cmd.send(Command::Refresh {
-                            t: StreamType::SinkInput,
-                            index,
-                        });
+                        dirty.mark(StreamType::SinkInput, index, Kind::Changed)
                     }
-                    _ => {}
-                },
-            )));
+                    _ => false,
+                };
+                if first {
+                    let _ = cmd.send(Command::Drain);
+                }
+            })));
         });
+    }
+
+    /// Looks at everything the server reported since the last pass.
+    fn drain_dirty(&mut self) {
+        let (entries, server) = self.dirty.take();
+
+        if server {
+            self.refresh_server();
+        }
+
+        for ((t, index), kind) in entries {
+            match kind {
+                Kind::Changed => self.refresh(t, index),
+                // The client closes the monitor when it drops the row, so a
+                // removal is a message rather than work for this thread.
+                Kind::Gone => {
+                    let _ = self.msg_tx.send(TxMessage::StreamRemove(t, index));
+                }
+            }
+        }
     }
 
     fn serve(mut self, commands: Receiver<Command>) {
@@ -246,8 +268,7 @@ impl Owner {
                     peak,
                 } => self.open_monitor(t, index, monitor_index, peak),
                 Command::CloseMonitor { t, index } => self.close_monitor(t, index),
-                Command::Refresh { t, index } => self.refresh(t, index),
-                Command::RefreshServer => self.refresh_server(),
+                Command::Drain => self.drain_dirty(),
                 Command::SetVu(enabled) => {
                     self.vu_enabled.store(enabled, Ordering::Relaxed);
                     monitor::set_vu_enabled(&self.mainloop, self.monitors.values(), enabled);
