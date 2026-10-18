@@ -26,7 +26,9 @@ use libpulse::stream::Stream;
 use libpulse::volume::ChannelVolumes;
 
 use super::monitor;
-use super::types::{Command, Dirty, Kind, MeterData, StreamType, TxMessage, TxStreamData};
+use super::types::{
+    Command, Dirty, Kind, MeterData, StreamType, Tombstones, TxMessage, TxStreamData,
+};
 use crate::constants::APP_NAME;
 use crate::errors::PulseError;
 
@@ -66,6 +68,7 @@ struct Owner {
     /// released yet without stranding a node on the server, so they wait here for
     /// their state callback to send `Command::ReleaseParked`.
     parked: Vec<Rc<RefCell<Stream>>>,
+    gone: Tombstones,
 }
 
 impl Owner {
@@ -101,6 +104,7 @@ impl Owner {
             dirty,
             monitors: HashMap::new(),
             parked: Vec::new(),
+            gone: Tombstones::default(),
         };
 
         owner.await_ready()?;
@@ -226,11 +230,17 @@ impl Owner {
                     (Some(Facility::Sink), Some(Operation::Removed)) => {
                         dirty.mark(StreamType::Sink, index, Kind::Gone)
                     }
+                    (Some(Facility::Sink), Some(Operation::New)) => {
+                        dirty.mark(StreamType::Sink, index, Kind::Fresh)
+                    }
                     (Some(Facility::Sink), Some(_)) => {
                         dirty.mark(StreamType::Sink, index, Kind::Changed)
                     }
                     (Some(Facility::SinkInput), Some(Operation::Removed)) => {
                         dirty.mark(StreamType::SinkInput, index, Kind::Gone)
+                    }
+                    (Some(Facility::SinkInput), Some(Operation::New)) => {
+                        dirty.mark(StreamType::SinkInput, index, Kind::Fresh)
                     }
                     (Some(Facility::SinkInput), Some(_)) => {
                         dirty.mark(StreamType::SinkInput, index, Kind::Changed)
@@ -255,11 +265,17 @@ impl Owner {
         }
 
         for ((t, index), kind) in entries {
+            let key = (t, index);
             match kind {
                 Kind::Changed => self.refresh(t, index),
+                Kind::Fresh => {
+                    self.gone.created(key);
+                    self.refresh(t, index);
+                }
                 // The client closes the monitor when it drops the row, so a
                 // removal is a message rather than work for this thread.
                 Kind::Gone => {
+                    self.gone.removed(key);
                     let _ = self.msg_tx.send(TxMessage::StreamRemove(t, index));
                 }
             }
@@ -413,6 +429,15 @@ impl Owner {
     ) {
         self.close_monitor(t, index);
         let key = (t, index);
+
+        // The row this open came from can have been rebuilt by an introspection
+        // reply that arrived after the server had already reported the stream
+        // gone. Tapping it would strand a node the daemon cannot be told about
+        // any more, so the meter stays dark for a stream that is not there.
+        if self.gone.refuses(key) {
+            tracing::debug!(?t, index, "refused to tap a stream the server removed");
+            return;
+        }
 
         match monitor::create_monitor_stream(
             self.context(),

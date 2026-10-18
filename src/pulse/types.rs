@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -126,6 +126,44 @@ pub enum Kind {
     Changed,
     /// It is gone.
     Gone,
+    /// It appeared. The one event that outranks a `Gone` for the same index:
+    /// indices come back, and a stream the server just created is real.
+    Fresh,
+}
+
+/// Indices the server reported gone and has not since reported created.
+///
+/// An introspection request can be answered after the removal was already seen,
+/// and the row that reply rebuilds asks for a monitor on a stream that is not
+/// there. Creating that monitor and releasing it a moment later is what stranded
+/// a node on the server for the life of the connection, so an open for a removed
+/// index is refused until a `New` for it says otherwise.
+#[derive(Default)]
+pub struct Tombstones {
+    gone: HashSet<(StreamType, u32)>,
+}
+
+/// Tombstones only ever need to cover a server round trip. The cap keeps a
+/// forgotten `New` from growing the set for the life of the session; clearing
+/// it falls back to the old behaviour rather than losing a meter.
+const MAX_TOMBSTONES: usize = 4096;
+
+impl Tombstones {
+    pub fn removed(&mut self, key: (StreamType, u32)) {
+        if self.gone.len() >= MAX_TOMBSTONES {
+            tracing::debug!(limit = MAX_TOMBSTONES, "forgetting the removal record");
+            self.gone.clear();
+        }
+        self.gone.insert(key);
+    }
+
+    pub fn created(&mut self, key: (StreamType, u32)) {
+        self.gone.remove(&key);
+    }
+
+    pub fn refuses(&self, key: (StreamType, u32)) -> bool {
+        self.gone.contains(&key)
+    }
 }
 
 /// Server changes waiting to be looked at.
@@ -158,7 +196,8 @@ impl Dirty {
         // the server sent before it noticed the removal must not turn the entry
         // back into a re-read: the re-read finds nothing and the row outlives
         // the stream. Only the creation event outranks a removal.
-        if !matches!(entries.get(&(t, index)), Some(Kind::Gone)) {
+        let gone = matches!(entries.get(&(t, index)), Some(Kind::Gone));
+        if !gone || kind == Kind::Fresh {
             entries.insert((t, index), kind);
         }
         was_empty
@@ -309,6 +348,34 @@ mod tests {
         assert_eq!(
             dirty.take().0,
             vec![((StreamType::SinkInput, 1), Kind::Gone)]
+        );
+    }
+
+    #[test]
+    fn a_removal_is_refused_until_the_server_creates_it_again() {
+        let mut gone = Tombstones::default();
+        let key = (StreamType::SinkInput, 42);
+        assert!(!gone.refuses(key));
+
+        gone.removed(key);
+        assert!(gone.refuses(key));
+
+        // A reply for it does not clear the record -- that reply is what we are
+        // guarding against. Only the server saying it created one does.
+        gone.removed(key);
+        assert!(gone.refuses(key));
+        gone.created(key);
+        assert!(!gone.refuses(key));
+    }
+
+    #[test]
+    fn a_creation_outranks_a_removal_in_the_same_batch() {
+        let dirty = Dirty::new();
+        assert!(dirty.mark(StreamType::SinkInput, 7, Kind::Gone));
+        assert!(!dirty.mark(StreamType::SinkInput, 7, Kind::Fresh));
+        assert_eq!(
+            dirty.take().0,
+            vec![((StreamType::SinkInput, 7), Kind::Fresh)]
         );
     }
 
