@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -12,7 +13,7 @@ use libpulse::mainloop::threaded::Mainloop;
 use libpulse::sample::{Format, Spec};
 use libpulse::stream::{FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream};
 
-use super::types::{StreamType, calculate_peak};
+use super::types::{Command, StreamType, calculate_peak};
 use crate::constants::PEAKS_RATE;
 use crate::errors::PulseError;
 
@@ -131,8 +132,8 @@ pub fn create_monitor_stream(
     Ok(stream)
 }
 
-/// Retire a monitor stream: drop the callbacks libpulse may still be invoking,
-/// disconnect, and release the last reference.
+/// Retire a monitor stream that was never connected: drop the callbacks libpulse
+/// may still be invoking, disconnect, and release the last reference.
 ///
 /// All of it under the mainloop lock, and the drop in particular: the binding's
 /// `Drop` calls `pa_stream_unref` without taking the lock, so letting the last
@@ -141,26 +142,81 @@ pub fn create_monitor_stream(
 pub fn teardown_monitor_stream(mainloop: &RefCell<Mainloop>, stream: Rc<RefCell<Stream>>) {
     let mut ml = mainloop.borrow_mut();
     ml.lock();
+    release_locked(stream);
+    ml.unlock();
+}
 
+/// A stream the daemon has not answered yet cannot be cancelled.
+///
+/// `pa_stream_disconnect()` answers `PA_ERR_BADSTATE` for it, so the only move
+/// left is `unref`, which frees our side while the create request is still on the
+/// wire. The daemon then goes ahead and creates the node, and no client object
+/// owns it: it outlives the stream it was tapping, the app's own books stay
+/// balanced, and only closing the connection clears it.
+fn cannot_be_cancelled(state: StreamState) -> bool {
+    state == StreamState::Creating
+}
+
+/// Releases a monitor stream, or hands it back if it cannot be released yet.
+///
+/// `Some` means it is still being created: the caller keeps it alive until the
+/// state callback installed here asks for another pass. Dropping one in that
+/// state is what left a source-output stranded on the server.
+pub fn release_monitor_stream(
+    mainloop: &RefCell<Mainloop>,
+    stream: Rc<RefCell<Stream>>,
+    wake: Sender<Command>,
+) -> Option<Rc<RefCell<Stream>>> {
+    let mut ml = mainloop.borrow_mut();
+    ml.lock();
+
+    let parked = {
+        let mut stream = stream.borrow_mut();
+        stream.set_read_callback(None);
+        cannot_be_cancelled(stream.get_state())
+    };
+
+    let parked = if parked {
+        // Weak again: this closure lives inside the stream it must not keep alive.
+        let weak = Rc::downgrade(&stream);
+        stream
+            .borrow_mut()
+            .set_state_callback(Some(Box::new(move || {
+                if let Some(stream) = weak.upgrade()
+                    && !cannot_be_cancelled(stream.borrow().get_state())
+                {
+                    let _ = wake.send(Command::ReleaseParked);
+                }
+            })));
+        Some(stream)
+    } else {
+        release_locked(stream);
+        None
+    };
+
+    ml.unlock();
+    parked
+}
+
+/// Clears what libpulse may call, cancels, and drops the last reference. The
+/// mainloop lock has to be held by the caller.
+fn release_locked(stream: Rc<RefCell<Stream>>) {
     let state;
-    let disconnected;
-    let strong = Rc::strong_count(&stream);
     {
         let mut stream = stream.borrow_mut();
         stream.set_read_callback(None);
+        stream.set_state_callback(None);
         state = stream.get_state();
-        disconnected = state.is_good().then(|| stream.disconnect());
+        if state == StreamState::Ready {
+            let _ = stream.disconnect();
+        }
     }
 
-    drop(stream);
-    ml.unlock();
-
-    // The server object outliving a clean teardown was bug #24: if this ever
-    // disagrees with `pactl list source-outputs`, the destroy never reached the
-    // daemon and the answer is in the two values below.
-    // strong must be 1: anything higher means another owner kept the pa_stream
+    // `strong` has to be 1: anything higher means another owner kept the pa_stream
     // alive past the map entry, so unref never reached the daemon's destroy.
-    tracing::debug!(?state, ?disconnected, strong, "tore monitor stream down");
+    let strong = Rc::strong_count(&stream);
+    drop(stream);
+    tracing::debug!(?state, strong, "released monitor stream");
 }
 
 /// Standalone callback logic for monitors.
@@ -234,4 +290,22 @@ pub fn set_vu_enabled<'a>(
     }
 
     mainloop.unlock();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_stream_still_being_created_has_to_be_parked() {
+        assert!(cannot_be_cancelled(StreamState::Creating));
+        for state in [
+            StreamState::Unconnected,
+            StreamState::Ready,
+            StreamState::Failed,
+            StreamState::Terminated,
+        ] {
+            assert!(!cannot_be_cancelled(state), "{state:?} can be released");
+        }
+    }
 }

@@ -106,6 +106,9 @@ pub enum Command {
         t: StreamType,
         index: u32,
     },
+    /// A parked monitor stream changed state and can be released now. Sent by
+    /// the parked stream's own state callback.
+    ReleaseParked,
     /// The dirty set has work. Sent on the empty-to-non-empty transition only,
     /// so a burst of server events costs one of these rather than one per event.
     Drain,
@@ -154,7 +157,7 @@ impl Dirty {
         // Once a stream is known gone it stays gone in this batch. A change that
         // the server sent before it noticed the removal must not turn the entry
         // back into a re-read: the re-read finds nothing and the row outlives
-        // the stream.
+        // the stream. Only the creation event outranks a removal.
         if !matches!(entries.get(&(t, index)), Some(Kind::Gone)) {
             entries.insert((t, index), kind);
         }

@@ -62,6 +62,10 @@ struct Owner {
     /// What the subscription callback left behind for us to look at.
     dirty: Arc<Dirty>,
     monitors: HashMap<(StreamType, u32), Rc<RefCell<Stream>>>,
+    /// Streams that were still being created when we retired them. They cannot be
+    /// released yet without stranding a node on the server, so they wait here for
+    /// their state callback to send `Command::ReleaseParked`.
+    parked: Vec<Rc<RefCell<Stream>>>,
 }
 
 impl Owner {
@@ -96,6 +100,7 @@ impl Owner {
             vu_enabled,
             dirty,
             monitors: HashMap::new(),
+            parked: Vec::new(),
         };
 
         owner.await_ready()?;
@@ -259,6 +264,12 @@ impl Owner {
                 }
             }
         }
+
+        // Any wake will do, not just the parked stream's own state callback: a
+        // missed one would otherwise hold a stream for the rest of the session.
+        if !self.parked.is_empty() {
+            self.release_parked();
+        }
     }
 
     fn serve(mut self, commands: Receiver<Command>) {
@@ -273,6 +284,7 @@ impl Owner {
                     peak,
                 } => self.open_monitor(t, index, monitor_index, peak),
                 Command::CloseMonitor { t, index } => self.close_monitor(t, index),
+                Command::ReleaseParked => self.release_parked(),
                 Command::Drain => self.drain_dirty(),
                 Command::SetVu(enabled) => {
                     self.vu_enabled.store(enabled, Ordering::Relaxed);
@@ -433,14 +445,34 @@ impl Owner {
             held = self.monitors.len(),
             "close monitor"
         );
-        if let Some(stream) = stream {
-            monitor::teardown_monitor_stream(&self.mainloop, stream);
+        if let Some(stream) = stream
+            && let Some(stream) =
+                monitor::release_monitor_stream(&self.mainloop, stream, self.cmd_tx.clone())
+        {
+            tracing::debug!(?t, index, waiting = self.parked.len() + 1, "parked");
+            self.parked.push(stream);
+        }
+    }
+
+    /// Second pass at the streams that were still being created when retired.
+    fn release_parked(&mut self) {
+        let waiting = std::mem::take(&mut self.parked);
+        for stream in waiting {
+            if let Some(stream) =
+                monitor::release_monitor_stream(&self.mainloop, stream, self.cmd_tx.clone())
+            {
+                self.parked.push(stream);
+            }
+        }
+        if !self.parked.is_empty() {
+            tracing::debug!(waiting = self.parked.len(), "still parked");
         }
     }
 
     fn shutdown(&mut self) {
         let context = self.context.take().expect("connected context to release");
         let monitors = std::mem::take(&mut self.monitors);
+        let parked = std::mem::take(&mut self.parked);
 
         let mut ml = self.mainloop.borrow_mut();
         ml.lock();
@@ -450,6 +482,13 @@ impl Owner {
         for stream in monitors.values() {
             let mut stream = stream.borrow_mut();
             stream.set_read_callback(None);
+        }
+        // Parked streams hold a state callback as well, and by now the context is
+        // going away, so there is nothing left to wait for.
+        for stream in &parked {
+            let mut stream = stream.borrow_mut();
+            stream.set_read_callback(None);
+            stream.set_state_callback(None);
         }
 
         {
@@ -461,6 +500,7 @@ impl Owner {
         // Everything libpulse may still reach is released with the lock held.
         // Streams first, as each holds a reference to the context.
         drop(monitors);
+        drop(parked);
         drop(context);
 
         ml.unlock();
