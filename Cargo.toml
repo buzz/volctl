@@ -48,6 +48,8 @@ trim = false
 [package.metadata.git-cliff.git]
 conventional_commits = true
 commit_parsers = [
+  { message = "^chore\\(release\\)", skip = true },
+  { message = "^docs: update CHANGELOG", skip = true },
   { message = "^feat", group = "✨ Features" },
   { message = "^fix", group = "🐛 Bug Fixes" },
   { message = "^docs", group = "📚 Documentation" },
