@@ -29,8 +29,9 @@ pub struct Pulse {
     /// The halves `start()` hands to the audio thread; `None` once started.
     thread_halves: Option<(Receiver<Command>, Sender<TxMessage>)>,
 
-    /// When false, peak monitor callbacks still read and discard audio data
-    /// (to prevent buffer overflow) but do not record a peak.
+    /// When false, peak monitor callbacks do not record peaks. Monitor streams
+    /// are corked when disabled; the read callback stays installed so
+    /// PEAK_DETECT state is preserved across transitions.
     vu_enabled: Arc<AtomicBool>,
 
     /// Where the PulseAudio thread parks server changes for the audio thread.

@@ -109,6 +109,12 @@ pub enum Command {
     /// A parked monitor stream changed state and can be released now. Sent by
     /// the parked stream's own state callback.
     ReleaseParked,
+    /// A monitor stream changed state; reapply the current VU state for this
+    /// stream on the owner thread. Sent by monitor stream state callbacks.
+    ApplyVu {
+        t: StreamType,
+        index: u32,
+    },
     /// The dirty set has work. Sent on the empty-to-non-empty transition only,
     /// so a burst of server events costs one of these rather than one per event.
     Drain,

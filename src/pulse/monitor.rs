@@ -17,6 +17,36 @@ use super::types::{Command, StreamType, calculate_peak};
 use crate::constants::PEAKS_RATE;
 use crate::errors::PulseError;
 
+fn monitor_flags(t: StreamType) -> StreamFlagSet {
+    // Start corked so creating a monitor while VU is off cannot briefly pull
+    // audio. The state callback applies the current VU state on READY.
+    StreamFlagSet::DONT_MOVE
+        | StreamFlagSet::ADJUST_LATENCY
+        | StreamFlagSet::PEAK_DETECT
+        | StreamFlagSet::START_CORKED
+        | if t == StreamType::SinkInput {
+            StreamFlagSet::DONT_INHIBIT_AUTO_SUSPEND
+        } else {
+            StreamFlagSet::empty()
+        }
+}
+
+fn vu_state_callback(wake: Sender<Command>, t: StreamType, stream_index: u32) -> Box<dyn FnMut()> {
+    Box::new(move || {
+        let _ = wake.send(Command::ApplyVu {
+            t,
+            index: stream_index,
+        });
+    })
+}
+
+/// Per-monitor outputs and the owner channel used for state notifications.
+pub struct MonitorOptions<'a> {
+    pub peak: &'a Arc<AtomicU32>,
+    pub vu_enabled: &'a Arc<AtomicBool>,
+    pub wake: Sender<Command>,
+}
+
 /// Create a monitor stream for peak detection on a given sink or sink input.
 pub fn create_monitor_stream(
     context: &RefCell<Context>,
@@ -24,9 +54,14 @@ pub fn create_monitor_stream(
     t: StreamType,
     stream_index: u32,
     monitor_index: u32,
-    peak: &Arc<AtomicU32>,
-    vu_enabled: &Arc<AtomicBool>,
+    options: MonitorOptions<'_>,
 ) -> Result<Rc<RefCell<Stream>>, PulseError> {
+    let MonitorOptions {
+        peak,
+        vu_enabled,
+        wake,
+    } = options;
+
     // A sink is recorded from its monitor source, addressed by index; a sink
     // input is attached to itself with set_monitor_stream below.
     let source = match t {
@@ -75,12 +110,12 @@ pub fn create_monitor_stream(
         // Setup read callback BEFORE connect_record to avoid a race where
         // PulseAudio delivers data before the handler is installed.
         //
-        // Weak on purpose: the closure lives inside the Stream, so a strong Rc
+        // Weak on purpose: callbacks live inside the Stream, so a strong Rc
         // would form a Stream -> callback -> Stream cycle and leak every C
         // pa_stream with its audio buffers.
         let stream_weak = Rc::downgrade(&stream);
         let peak_cell = Arc::clone(peak);
-        let vu_enabled = vu_enabled.clone();
+        let read_vu_enabled = vu_enabled.clone();
 
         stream_mut.set_read_callback(Some(Box::new(move |_| {
             // IMPORTANT: We are in the pulse thread.
@@ -92,7 +127,7 @@ pub fn create_monitor_stream(
             // the runtime aborts the process instead. Nothing in the peak path
             // is worth dying for, so stop the unwind here and log.
             if catch_unwind(AssertUnwindSafe(|| {
-                monitor_read_callback(&mut stream_rc.borrow_mut(), &peak_cell, &vu_enabled);
+                monitor_read_callback(&mut stream_rc.borrow_mut(), &peak_cell, &read_vu_enabled);
             }))
             .is_err()
             {
@@ -100,21 +135,14 @@ pub fn create_monitor_stream(
             }
         })));
 
-        // Build flags: always use DONT_MOVE, ADJUST_LATENCY, PEAK_DETECT.
-        // For sink inputs, add DONT_INHIBIT_AUTO_SUSPEND so PA can auto-suspend
-        // the monitor stream when the app is idle (saves CPU).
-        //
-        // NOTE: No START_CORKED here. A stream created while VU is off reads and
-        // discards its data, and Command::SetVu corks it from then on. Starting
-        // corked would mean tracking an uncork against the READY transition.
-        let flags = StreamFlagSet::DONT_MOVE
-            | StreamFlagSet::ADJUST_LATENCY
-            | StreamFlagSet::PEAK_DETECT
-            | if t == StreamType::SinkInput {
-                StreamFlagSet::DONT_INHIBIT_AUTO_SUSPEND
-            } else {
-                StreamFlagSet::empty()
-            };
+        // Only notify the owner here. This callback can run while creation
+        // still holds the stream's RefCell borrow, so it must not access stream.
+        // The notification is queued during open_monitor; the single owner
+        // thread cannot dequeue it until open_monitor returns and inserts the
+        // stream. Keep that ordering, or a VU-on stream can remain corked.
+        stream_mut.set_state_callback(Some(vu_state_callback(wake, t, stream_index)));
+
+        let flags = monitor_flags(t);
 
         let mut ml = mainloop.borrow_mut();
         ml.lock();
@@ -253,6 +281,42 @@ fn monitor_read_callback(stream: &mut Stream, peak: &AtomicU32, vu_enabled: &Arc
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CorkAction {
+    None,
+    Cork,
+    Uncork,
+}
+
+fn cork_action(corked: Option<bool>, enabled: bool) -> CorkAction {
+    match (enabled, corked) {
+        (true, Some(false)) => CorkAction::None,
+        (true, _) => CorkAction::Uncork,
+        (false, Some(true)) => CorkAction::None,
+        (false, _) => CorkAction::Cork,
+    }
+}
+
+fn apply_vu_state(stream: &mut Stream, enabled: bool) {
+    // Creating streams are synchronized by their state callback on READY.
+    if stream.get_state() != StreamState::Ready {
+        return;
+    }
+
+    // If querying the current state fails, issue the desired operation anyway.
+    // Cork and uncork are idempotent, and their results are intentionally
+    // fire-and-forget, as before.
+    match cork_action(stream.is_corked().ok(), enabled) {
+        CorkAction::Cork => {
+            let _ = stream.cork(None);
+        }
+        CorkAction::Uncork => {
+            let _ = stream.uncork(None);
+        }
+        CorkAction::None => {}
+    }
+}
+
 /// Enable or disable VU peak monitoring on all monitor streams.
 /// When disabled, streams are corked (stops data flow) but the read
 /// callback stays installed. Removing and re-adding the callback breaks
@@ -266,27 +330,7 @@ pub fn set_vu_enabled<'a>(
     mainloop.lock();
 
     for stream_rc in streams {
-        let mut monitor = stream_rc.borrow_mut();
-        // Only operate on streams that are fully connected (READY).
-        // Streams in CREATING state will be handled when they transition.
-        if monitor.get_state() == StreamState::Ready {
-            // No completion callback: one would hand libpulse a pointer into
-            // this stream's wrapper, to be called whenever the operation ends,
-            // including after the wrapper is gone. We don't need to know.
-            if enabled {
-                // Uncork to resume data flow. The read callback is already
-                // installed from stream creation and stays active.
-                if monitor.is_corked().unwrap_or(false) {
-                    let _ = monitor.uncork(None);
-                }
-            } else {
-                // Cork to stop data flow. The callback stays installed
-                // so PEAK_DETECT state is preserved.
-                if !monitor.is_corked().unwrap_or(true) {
-                    let _ = monitor.cork(None);
-                }
-            }
-        }
+        apply_vu_state(&mut stream_rc.borrow_mut(), enabled);
     }
 
     mainloop.unlock();
@@ -295,6 +339,41 @@ pub fn set_vu_enabled<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_callback_only_notifies_the_owner() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut callback = vu_state_callback(tx, StreamType::Sink, 7);
+        callback();
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Command::ApplyVu {
+                t: StreamType::Sink,
+                index: 7
+            }
+        ));
+    }
+
+    #[test]
+    fn monitor_streams_start_corked() {
+        for t in [StreamType::Sink, StreamType::SinkInput] {
+            assert!(
+                monitor_flags(t).contains(StreamFlagSet::START_CORKED),
+                "{t:?} must not pull audio before its VU state is applied"
+            );
+        }
+    }
+
+    #[test]
+    fn cork_actions_follow_the_desired_vu_state() {
+        assert_eq!(cork_action(Some(false), false), CorkAction::Cork);
+        assert_eq!(cork_action(Some(true), false), CorkAction::None);
+        assert_eq!(cork_action(Some(true), true), CorkAction::Uncork);
+        assert_eq!(cork_action(Some(false), true), CorkAction::None);
+        // A failed state query must not leave the stream in the wrong state.
+        assert_eq!(cork_action(None, false), CorkAction::Cork);
+        assert_eq!(cork_action(None, true), CorkAction::Uncork);
+    }
 
     #[test]
     fn only_a_stream_still_being_created_has_to_be_parked() {

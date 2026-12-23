@@ -301,6 +301,17 @@ impl Owner {
                 } => self.open_monitor(t, index, monitor_index, peak),
                 Command::CloseMonitor { t, index } => self.close_monitor(t, index),
                 Command::ReleaseParked => self.release_parked(),
+                Command::ApplyVu { t, index } => {
+                    // open_monitor inserts a successfully created stream before
+                    // returning, and this thread cannot dequeue ApplyVu until
+                    // then. Re-read the current state rather than carrying a
+                    // snapshot: a stale notification may name a newer stream
+                    // with the same key.
+                    let enabled = self.vu_enabled.load(Ordering::Relaxed);
+                    if let Some(stream) = self.monitors.get(&(t, index)) {
+                        monitor::set_vu_enabled(&self.mainloop, std::iter::once(stream), enabled);
+                    }
+                }
                 Command::Drain => self.drain_dirty(),
                 Command::SetVu(enabled) => {
                     self.vu_enabled.store(enabled, Ordering::Relaxed);
@@ -445,8 +456,11 @@ impl Owner {
             t,
             index,
             monitor_index,
-            &peak,
-            &self.vu_enabled,
+            monitor::MonitorOptions {
+                peak: &peak,
+                vu_enabled: &self.vu_enabled,
+                wake: self.cmd_tx.clone(),
+            },
         ) {
             Ok(stream) => {
                 self.monitors.insert(key, stream);
@@ -507,9 +521,10 @@ impl Owner {
         for stream in monitors.values() {
             let mut stream = stream.borrow_mut();
             stream.set_read_callback(None);
+            stream.set_state_callback(None);
         }
-        // Parked streams hold a state callback as well, and by now the context is
-        // going away, so there is nothing left to wait for.
+        // Parked streams may still have a state callback waiting for release,
+        // and by now the context is going away, so there is nothing left to wait for.
         for stream in &parked {
             let mut stream = stream.borrow_mut();
             stream.set_read_callback(None);
