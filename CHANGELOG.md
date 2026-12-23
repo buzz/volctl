@@ -1,6 +1,47 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [1.1.0](https://github.com/buzz/volctl/compare/v1.0.1...v1.1.0) - 2026-12-23
+
+### ♻️ Refactoring
+- let one thread own the PulseAudio objects by [@buzz](https://github.com/buzz) ([1892e51](https://github.com/buzz/volctl/commit/1892e513cf216a81e23067f93bc38ef285920de4))
+- take the program name from the package by [@buzz](https://github.com/buzz) ([2e3d786](https://github.com/buzz/volctl/commit/2e3d7869f4824b54bf3628fcd6b0810d5019aaa9))
+
+### ⚡ Performance
+- put peaks in a cell instead of a queue by [@buzz](https://github.com/buzz) ([0eebe95](https://github.com/buzz/volctl/commit/0eebe958c8380b7a43c59619f1dca40e87b72b1f))
+- coalesce server events instead of queueing them by [@buzz](https://github.com/buzz) ([c62010e](https://github.com/buzz/volctl/commit/c62010e5106fdee47d683c8c959bb222e026ff08))
+
+### ✨ Features
+- add background blur option (ext-background-effect) by [@buzz](https://github.com/buzz) ([a1a11b9](https://github.com/buzz/volctl/commit/a1a11b986d98b7e3d849de459d7d47e21ee290d5))
+- add user CSS file for the OSD appearance by [@buzz](https://github.com/buzz) ([acd74d5](https://github.com/buzz/volctl/commit/acd74d52d9d05e0fc58bcd702b1fce6b8ed0e5a5))
+
+### 🐛 Bug Fixes
+- detach monitor-stream callbacks before the stream dies by [@buzz](https://github.com/buzz) ([1d3a8c1](https://github.com/buzz/volctl/commit/1d3a8c1a7f85c9230232f46b1f54e9301240169c))
+- run startup work only on the first activation by [@buzz](https://github.com/buzz) ([109fd15](https://github.com/buzz/volctl/commit/109fd156857ca3dcc82e722eedb0a13691ad5446))
+- cap glibc malloc arenas at two by [@buzz](https://github.com/buzz) ([feb6b03](https://github.com/buzz/volctl/commit/feb6b03072d731977f6c4ef766bd3b5f43408df5))
+- keep one error dialog on screen by [@buzz](https://github.com/buzz) ([b4a0cbd](https://github.com/buzz/volctl/commit/b4a0cbd17c9a5bfa0f5c7a46dce40cedbebb4fae))
+- bound the monitor stream buffer by [@buzz](https://github.com/buzz) ([f48fe3c](https://github.com/buzz/volctl/commit/f48fe3c4613b87c1edff405c25a886d56b452dc8))
+- wait for the context instead of polling it by [@buzz](https://github.com/buzz) ([6366fa5](https://github.com/buzz/volctl/commit/6366fa544427cacbcc429f65554269c292a7f62d))
+- lock the mainloop around every context call by [@buzz](https://github.com/buzz) ([1b7b98c](https://github.com/buzz/volctl/commit/1b7b98c63d6385e4498985954e4d930c40325b3c))
+- keep panics out of the peak callback by [@buzz](https://github.com/buzz) ([6b8c6de](https://github.com/buzz/volctl/commit/6b8c6de93aea5c6f70e9133e54e40b33b75d1668))
+- drop the pending timers with the controller by [@buzz](https://github.com/buzz) ([b3b798a](https://github.com/buzz/volctl/commit/b3b798af9bc81fadbf650b56492b28786bf4e10b))
+- call the PulseAudio connection volctl by [@buzz](https://github.com/buzz) ([1f6a6e2](https://github.com/buzz/volctl/commit/1f6a6e2ce99df3e7baad92dd437f863087a8508c))
+- read the schema id from the constants instead of a copy by [@buzz](https://github.com/buzz) ([326bce8](https://github.com/buzz/volctl/commit/326bce8be97160bcd1501971e130454b9cd79a6c))
+- resolve the default sink whenever either side changes by [@buzz](https://github.com/buzz) ([23f0165](https://github.com/buzz/volctl/commit/23f0165064b681726a24081f03b7da15ea3f9e7e))
+- let a removal outrank a stale change in the same burst by [@buzz](https://github.com/buzz) ([eda2808](https://github.com/buzz/volctl/commit/eda28086a42a0b0db151480ceb850b0c41b28393))
+- treat a reply that carries nothing as a removal by [@buzz](https://github.com/buzz) ([59c5616](https://github.com/buzz/volctl/commit/59c561681f0215ed061009970752fdae7f8d34cb))
+- never release a monitor stream the daemon has not answered yet by [@buzz](https://github.com/buzz) ([3596dcd](https://github.com/buzz/volctl/commit/3596dcdcc161af3f378327bc75aff215a86b3b25))
+- refuse to tap a stream the server already removed by [@buzz](https://github.com/buzz) ([6b13068](https://github.com/buzz/volctl/commit/6b1306883e043839dac91530003eed14959e5e03))
+- synchronize monitor VU state by [@buzz](https://github.com/buzz) ([4444318](https://github.com/buzz/volctl/commit/4444318a76bd1408f84d925fb9f5cb1ac7b73a8a))
+
+### 📚 Documentation
+- point the snixembed link at sourcehut by [@buzz](https://github.com/buzz) ([38a158f](https://github.com/buzz/volctl/commit/38a158f155901e00240d786dd702d8ff1e96c550))
+
+### 🔧 Miscellaneous Chores
+- trace the pulse lifecycle behind VOLCTL_LOG by [@buzz](https://github.com/buzz) ([63fa71f](https://github.com/buzz/volctl/commit/63fa71f083f22c4006a374c1e1bcc7ab1beb9e19))
+- say whether a dropped monitor stream really lost its last reference by [@buzz](https://github.com/buzz) ([a5846af](https://github.com/buzz/volctl/commit/a5846af41cf48ad55704cde932d0b7066d7848d7))
+- skip release and changelog bookkeeping commits ([b203818](https://github.com/buzz/volctl/commit/b203818fa1cc24a8e42570eaf1828f16f7f0d6e4))
+
 ## [1.0.1](https://github.com/buzz/volctl/compare/v1.0.0...v1.0.1) - 2026-09-18
 
 ### ✨ Features
@@ -17,9 +58,6 @@ All notable changes to this project will be documented in this file.
 - add volctl-bin AUR link by [@buzz](https://github.com/buzz) ([5aaed43](https://github.com/buzz/volctl/commit/5aaed43d89f52c751889c6a566c093f8189d8071))
 - add icon to README.md by [@buzz](https://github.com/buzz) ([f546e8a](https://github.com/buzz/volctl/commit/f546e8a26bcef8c334f4e14e14c4af2e8bdbd489))
 - spell out the SNI tray host requirement by [@buzz](https://github.com/buzz) ([8cb95e8](https://github.com/buzz/volctl/commit/8cb95e8f7cbfe6965189371e934e8944f6750b92))
-
-### 🔧 Miscellaneous Chores
-- v1.0.1 by [@buzz](https://github.com/buzz) ([cd47c32](https://github.com/buzz/volctl/commit/cd47c3231985610de9ea4ca380a48cb40a42013d))
 
 ## [1.0.0](https://github.com/buzz/volctl/compare/v0.9.5...v1.0.0) - 2026-05-24
 
