@@ -35,7 +35,7 @@ so something in the session has to provide a tray host: KDE, Xfce, Cinnamon,
 MATE, LXQt, GNOME (with an extension), waybar's tray module on Hyprland and
 other Wayland compositors, etc. Window managers with an XEmbed-only systray
 (dwm and derivatives) need a bridge such as
-[snixembed](https://github.com/resloved/snixembed). Without any tray host volctl
+[snixembed](https://git.sr.ht/~steef/snixembed). Without any tray host volctl
 still runs, but only the OSD works: the mixer popup and the preferences are
 reached from the tray icon.
 
